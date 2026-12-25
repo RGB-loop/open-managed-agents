@@ -1,6 +1,6 @@
 ---
 title: Getting Started in the Console
-description: Sign up, create an agent, run a session, manage skills and vaults — all from the openma.ai UI.
+description: "Navigate the OpenMA Console at app.openma.ai: create agents and environments, stream live sessions, and configure Model Cards, Skills, Vaults, Memory, and API keys."
 ---
 
 import { Steps, Aside, LinkCard } from '@astrojs/starlight/components';
@@ -17,10 +17,12 @@ The left sidebar groups everything into three areas:
 
 ### Core
 
-- **Dashboard** — a one-page view of your agents, recent sessions, and usage.
+- **Dashboard** — a one-page view of your agents, recent sessions, and usage, plus a 3-step CLI quickstart pre-filled with the current Console origin (`oma auth login --base-url`, `OMA_BASE_URL` / `OMA_API_KEY`, and a copyable setup prompt with the `openma` skill).
 - **Agents** — list, create, edit, archive. Click an agent to see its config and version history.
 - **Sessions** — every conversation across every agent, with the live event stream when one is running.
 - **Environments** — sandbox templates. Define which Python / Node / apt packages are pre-installed, set network rules.
+
+A turn can include progress messages before the final answer. Expand the work summary to inspect intermediate steps. Each message displays its own text in full.
 
 ### Configuration
 
@@ -62,6 +64,10 @@ The left sidebar groups everything into three areas:
 
 ## Common workflows
 
+In **Sessions → Create session**, enter an optional **Title** to identify the conversation in the list. Leave it blank to create the session without a title.
+
+While a session is running, an additional message stays in the queue until consumed. After that, it appears in the current turn, including after a reload.
+
 ### Add a Vault so an agent can call a private API
 
 1. **Vaults → New vault** — pick "Bearer token", paste it, bind it to the host (e.g. `api.example.com`).
@@ -74,10 +80,16 @@ The left sidebar groups everything into three areas:
 2. Edit your agent → **Environment** → select the new environment.
 3. The agent now has `bash`, `read`, `write`, `edit`, `glob`, `grep` running inside a per-session container.
 
+In **Trace**, a worker receipt and the final result for one tool call share a step. Expand the source events for both records. **turn interrupted** means the turn ended after a stop request without a recorded result. It does not confirm that the command stopped.
+
 ### Connect a custom MCP server
 
 1. Edit an agent → **MCP servers** → paste the URL.
 2. The platform handshakes with the server and registers each tool as `mcp_<server>_<tool>`. They become callable on the next session.
+
+### Download a session output
+
+Open the session in its workspace, select **Files**, then click the filename. The download uses the same workspace as the file list. If it fails, check the message next to the filename and try again.
 
 ## Where to go next
 

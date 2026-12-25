@@ -21,7 +21,6 @@ import { loadNodeManagedAcpRecoveryHistory } from "../lib/node-managed-acp-recov
 import { resolveProtocolEndpointsFromModelCard } from "@open-managed-agents/inference-proxy";
 import { resolveManagedSubagentSession } from "../lib/node-managed-subagents.js";
 import { installEnvironmentPackages } from "../lib/environment-packages";
-import { createManagedSandboxBuilder } from "../lib/node-managed-sandbox-builder";
 import { createNodeEnvironmentCache } from "../lib/environment-cache";
 import { SqlKvStore } from "@open-managed-agents/kv-store/adapters/sql";
 import { nodeSessionSandboxWarning } from "../lib/node-session-sandbox-warning";
@@ -33,16 +32,15 @@ import { buildOpenAISubagentTools, nodeOpenAISubagentPolicy, openAISubagentSessi
 import { createNodeOpenAIArtifactPublisher, withReportedArtifactPublication } from "../openai-artifact-publication.js";
 
 import {
-  buildTools, disposeTools, composeSystemPrompt, agentUsesAssemblySkillMount, type HarnessContext,
+  buildTools, disposeTools, mainModelToolOptions, composeSystemPrompt, agentUsesAssemblySkillMount, type HarnessContext,
   readHarnessAgentModelSettings, createPiModelRuntime, resolveHarness,
 } from "@open-managed-agents/agent-harness";
 import { createNodeCodemodeRuntime } from "@open-managed-agents/agent-harness/codemode-node";
 
-import { generateText } from "ai";
 
 import { createBuiltinCapDeviceFlow } from "@open-managed-agents/oma-cap-adapter";
 import { buildMcpOAuthCliRoutes, buildMcpOAuthCliCallback, buildCapCliDeviceFlowRoutes, buildMcpOAuthRoutes, buildCredentialRoutes as buildManagedCredentialRoutes, buildDeploymentRoutes as buildManagedDeploymentRoutes, buildDeploymentRunRoutes as buildManagedDeploymentRunRoutes, buildDreamRoutes as buildManagedDreamRoutes, buildEnvironmentRoutes as buildManagedEnvironmentRoutes, buildEnvironmentWorkRoutes as buildManagedEnvironmentWorkRoutes, buildFileRoutes as buildManagedFileRoutes, buildMemoryStoreRoutes as buildManagedMemoryStoreRoutes, buildMemoryRoutes as buildManagedMemoryRoutes, buildMemoryVersionRoutes as buildManagedMemoryVersionRoutes, buildModelRoutes as buildManagedModelRoutes, buildSkillRoutes as buildManagedSkillRoutes, buildSkillVersionRoutes as buildManagedSkillVersionRoutes, buildTunnelCertificateRoutes as buildManagedTunnelCertificateRoutes, buildTunnelRoutes as buildManagedTunnelRoutes, buildVaultRoutes as buildManagedVaultRoutes, buildUserProfileRoutes as buildManagedUserProfileRoutes } from "@open-managed-agents/managed-agents-api";
-import { activeModelCardPricing, McpOAuthCliService, CapCliDeviceFlowApplicationService, McpOAuthApplicationService, SandboxCredentialAdmission, SessionCreateAdmissionService, SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplicationService, type SessionEnvironmentSourcePort } from "@open-managed-agents/managed-agents-application";
+import { activeModelCardPricing, McpOAuthCliService, CapCliDeviceFlowApplicationService, McpOAuthApplicationService, SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplicationService, type SessionEnvironmentSourcePort } from "@open-managed-agents/managed-agents-application";
 import { bindPort, defineAppModule, providePort } from "@open-managed-agents/app";
 import { managedAgentsPortTokens } from "@open-managed-agents/app/managed-agents";
 import { deploymentAgentSourcePort, deploymentEnvironmentSourcePort, deploymentFileSourcePort, deploymentMemoryStoreSourcePort, deploymentSchedulePlannerPort, deploymentSessionLauncherPort, deploymentVaultSourcePort } from "@open-managed-agents/app/modules/deployments";
@@ -66,10 +64,10 @@ import { SqlSkillStore } from "@open-managed-agents/skill-store-sql";
 import { SqlTunnelStore } from "@open-managed-agents/tunnel-store-sql";
 import { SqlUserProfileStore } from "@open-managed-agents/user-profile-store-sql";
 import { SqlEnvironmentWorkStore, type EnvironmentWorkSecretCipher } from "@open-managed-agents/environment-work-store-sql";
-import { ensureMysqlWorkInputsSchema, SqlMcpOAuthCliStore, SqlDeploymentAgentSource, SqlDeploymentVaultSource, SqlEnvironmentPersistence, SqlFileMetadataPersistence, SqlMemoryStoreSource, SqlManagedSessionsComposition, SqlPersistedSessionEventStream, SqlReplicatedSessionEventStream, SqlSessionEnvironmentSource, SqlSessionSource, SqlSessionRuntimeProjectionPersistence, SqlSessionEventPersistence } from "@open-managed-agents/managed-agents-adapters-sql";
+import { ensureMysqlWorkInputsSchema, SqlMcpOAuthCliStore, SqlDeploymentAgentSource, SqlDeploymentVaultSource, SqlEnvironmentPersistence, SqlFileMetadataPersistence, SqlMemoryStoreSource, SqlManagedSessionsComposition, SqlPersistedSessionEventStream, SqlReplicatedSessionEventStream, SqlSessionEnvironmentSource, SqlSessionSource, SqlSessionEventPersistence, SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapters-sql";
 import { createSqlSessionRuntimeReaders, ensureSessionExecutionClaimLockSchema, ensureSessionExecutionCoordinatorSchema, SqlSessionExecutionCoordinator } from "@open-managed-agents/session-runtime-sql";
 import { MemorySessionRealtimeHub } from "@open-managed-agents/session-realtime-memory";
-import { encodeRuntimeSessionEvent, AnthropicMessagesDreamCurator, ApplicationDreamMemoryWorkspace, ModelCardCatalogSource, CronDeploymentSchedulePlanner, EnvironmentAwareSessionEventDispatchRouter, EnvironmentAwareSessionEventStreamRouter, EnvironmentAwareSessionLifecycleRouter, TimerEnvironmentWorkAvailabilityWaiter, McpOAuthCredentialValidationProbe, inProcessDreamExecutionSchedulerModule, LocalTunnelProvisioner, SealedEnvironmentWorkSessionCredentialIssuer, StandardWebhookEnvironmentWorkWakeup, DeduplicatingDreamCurator, WebCryptoTunnelCertificateAuthority, WebCryptoTunnelTokenManager, WebCryptoMemoryContentDescriptor, ZipSkillPackageCompiler } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { encodeRuntimeSessionEvent, AnthropicMessagesDreamCurator, ApplicationDreamMemoryWorkspace, ModelCardCatalogSource, CronDeploymentSchedulePlanner, EnvironmentAwareSessionEventDispatchRouter, EnvironmentAwareSessionEventStreamRouter, EnvironmentAwareSessionLifecycleRouter, EnvironmentWorkSessionTokenIssuer, EnvironmentWorkTokenCache, TimerEnvironmentWorkAvailabilityWaiter, McpOAuthCredentialValidationProbe, inProcessDreamExecutionSchedulerModule, LocalTunnelProvisioner, StandardWebhookEnvironmentWorkWakeup, DeduplicatingDreamCurator, WebCryptoTunnelCertificateAuthority, WebCryptoTunnelTokenManager, WebCryptoMemoryContentDescriptor, ZipSkillPackageCompiler } from "@open-managed-agents/managed-agents-adapters-runtime";
 
 import { BlobFileContentStore } from "@open-managed-agents/managed-agents-adapters-blob";
 
@@ -84,13 +82,13 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
 
-import { allowAllLegacyHarnessTools, toLegacyHarnessAgentConfig, toLegacyHarnessEnvironmentConfig, resolveNodeManagedAuxiliaryToolModel } from "../lib/node-managed-agent-codec.js";
+import { toLegacyHarnessAgentConfig, toLegacyHarnessEnvironmentConfig, resolveNodeManagedAuxiliaryToolModel } from "../lib/node-managed-agent-codec.js";
 import { NodeManagedConfirmedToolExecutor } from "../lib/node-managed-confirmed-tool-executor.js";
-import { NodeManagedOutcomeEvaluator } from "../lib/node-managed-outcome-evaluator.js";
-import { ManagedCredentialResolver, createCredentialEgressRelay } from "@open-managed-agents/managed-credential-resolver";
-import { authenticateSandboxEgress, createVaultPlaceholders } from "@open-managed-agents/sandbox-gateway";
+import { NodeManagedOutcomeEvaluator, runNodeOutcomeModelStep } from "../lib/node-managed-outcome-evaluator.js";
+import { ManagedCredentialResolver, createCredentialEgressRelay, createEgressSignRateLimiter } from "@open-managed-agents/managed-credential-resolver";
+import { authenticateSandboxEgress, createVaultPlaceholders, EGRESS_CA_CIPHER_PURPOSE } from "@open-managed-agents/sandbox-gateway";
 import { isSessionExecutionFenceActive, sessionExecutionLeasesFrom, type SessionExecutionAttemptRef } from "@open-managed-agents/session-runtime/execution-lease";
-import { sessionTurnResourceGuidance } from "@open-managed-agents/session-runtime";
+import { acpSessionMcpReceiptsFact, sessionTurnResourceGuidance } from "@open-managed-agents/session-runtime";
 import { HttpMcpOAuth, webCryptoMcpOAuthPkce, webCryptoMcpOAuthCliSecrets } from "@open-managed-agents/managed-agents-adapters-http";
 import { builtinSpecs, createSpecRegistry } from "@open-managed-agents/cap";
 import { createNodeRepositoryEgress } from "../lib/node-repository-egress.js";
@@ -99,18 +97,26 @@ import { buildCredentialEgressRoutes } from "@open-managed-agents/managed-agents
 import { ApplicationBackedNodeManagedSessionRuntimeEngine, createNodeSessionExecutionRuntime, DefaultNodeManagedSessionRuntimeDriver, NodeManagedSessionRuntimeAdapter } from "../lib/node-managed-session-runtime.js";
 import { DefaultNodeManagedSessionRunner } from "../lib/node-managed-session-runner.js";
 import {
+  nodeManagedGuidanceSandbox,
   nodeManagedMemoryFacts,
-  preparedNodeManagedSkillFacts,
   resolveNodeManagedSkillMounts,
+  resolveNodeManagedTurnSkillFacts,
   buildNodeManagedAppendablePromptReminders,
   NodeManagedSessionInputPreparer,
   nodeManagedMemoryStoreModeName,
 } from "../lib/node-managed-session-inputs.js";
 import { NodeManagedMemorySnapshotMaterializer } from "../lib/node-managed-memory-snapshots.js";
 import { NodeSessionSandboxes, sandboxIdlePauseMs, sandboxSnapshotIntervalMs } from "../lib/node-session-sandbox.js";
+import { createNodeEgressNetworkingPolicyResolver, createNodeSessionAdmission } from "../lib/node-session-networking.js";
 import { createNodeSessionStorage } from "../lib/node-session-storage.js";
 import { NodeSessionExecutionWorker } from "../lib/node-session-execution-worker.js";
+import { resolveNodeSessionWakeupRuntime } from "../lib/node-session-wakeup-queue.js";
+import { createNodeExecutionRedeliveryDecider } from "../lib/node-execution-redelivery-decider.js";
+import { createNodeExecutionReconciler } from "../lib/node-execution-reconciler.js";
+import { createManagedNodeToolWorker, shouldAttachWorkerMcp } from "../lib/node-managed-tool-worker.js";
+import { isToolRequestSandboxFenceActive, isToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
+  BlobMcpReceiptStore,
   createMcpProxyBinding,
   type InferenceProxyPorts,
   type McpProxyPorts,
@@ -147,7 +153,6 @@ export async function createManagedNodeRuntime(
     sessionOutputs,
     sharedSessionOutputs,
     filesBlob,
-    buildSandbox,
     resolveNodeModelCreds,
     resolveDreamModelCredentials,
     buildNodeLanguageModel,
@@ -184,11 +189,13 @@ export async function createManagedNodeRuntime(
     warn: (fields: Record<string, unknown>, message: string) => logger.warn(fields, message),
   };
   const proxySessions = { managed: new SqlSessionSource(sql), legacy: sessionsService };
+  const mcpReceiptStore = new BlobMcpReceiptStore({ blobs: filesBlob });
   const mcpProxyPorts: McpProxyPorts = {
     sessions: proxySessions,
     legacyCredentials: credentialService,
     managedCredentials: () => managedCredentialResolver,
     accessLoss: await createNodeAccessLossRuntime(sql),
+    receipts: mcpReceiptStore,
     log: proxyLog,
   };
   const inferenceProxyPorts: InferenceProxyPorts = {
@@ -229,6 +236,7 @@ export async function createManagedNodeRuntime(
   const managedSessionExecutionCoordinator = new SqlSessionExecutionCoordinator(sql, {
     serializeSessionClaims: config.workspace.strategy === "checkpoint_restore",
     sweepIntervalMs: 5_000,
+    decideForRecord: createNodeExecutionRedeliveryDecider({ sql, logger }),
     onFailedExecution: execution => managedRuntimeDriver.finalizeDeadExecution(execution),
     onError: (error, op) => logger.error(
       { err: error, op },
@@ -240,18 +248,22 @@ export async function createManagedNodeRuntime(
   // row is the authority; a fence snapshot's own expiresAt is not.
   const managedSessionExecutionLeases = sessionExecutionLeasesFrom(input => managedSessionExecutionCoordinator.find(input));
   async function isManagedSessionExecutionFenceActive(fence: SessionExecutionAttemptRef & { expiresAt: string }): Promise<boolean> {
-    return isSessionExecutionFenceActive(managedSessionExecutionLeases, fence);
+    return isToolRequestSandboxTokenRef(fence)
+      ? isToolRequestSandboxFenceActive(sql, fence)
+      : isSessionExecutionFenceActive(managedSessionExecutionLeases, fence);
   }
 
+  const managedEgressCaCrypto = secrets?.cipherFor(EGRESS_CA_CIPHER_PURPOSE) ?? null;
+  const egressSignRateLimit = createEgressSignRateLimiter();
   const managedAcpCapabilities = createNodeManagedAcpCapabilities({
-    gatewayBaseUrl: config.http.publicBaseUrl,
-    now: () => new Date(),
-    sql,
+    gatewayBaseUrl: config.http.publicBaseUrl, now: () => new Date(), sql,
+    ...(managedEgressCaCrypto ? { egressCaCipher: managedEgressCaCrypto } : {}),
   });
 
   const managedSessionOutputCollector = new NodeManagedSessionOutputCollector({
     outputsRoot,
     isFenceActive: isManagedSessionExecutionFenceActive,
+    ...(sharedSessionOutputs === undefined ? { localProviderOutputs: true } : {}),
     ...(sharedSessionOutputs === undefined ? {} : { shared: sharedSessionOutputs }),
   });
   const workspaceCheckpoints = config.workspace.strategy === "checkpoint_restore"
@@ -267,12 +279,13 @@ export async function createManagedNodeRuntime(
   if (environmentCache !== undefined) disposables.add("environment_cache", () => environmentCache.dispose());
 
   // One decision for the deployment: native mounts only when the composed
-  // factory declares them; every other sandbox file-syncs Memory Stores.
-  const memoryStoreMode = nodeManagedMemoryStoreModeName(components.sandbox);
+  // adapter declares them; every other sandbox file-syncs Memory Stores.
+  const memoryStoreMode = nodeManagedMemoryStoreModeName(components.sessionSandboxAdapter);
   const managedMemoriesFor = (workspaceId: string) =>
     managedMemoriesApplicationForWorkspace(workspaceId).port(managedAgentsPortTokens.memories);
   const managedSessionInputs = (workspaceId: string) => new NodeManagedSessionInputPreparer({
     sharedOutputs: sharedSessionOutputs !== undefined,
+    localOutputs: sharedSessionOutputs === undefined,
     files: managedPlatform.app({ workspaceId }).port(managedAgentsPortTokens.files),
     skillVersions: managedPlatform.app({ workspaceId }).port(managedAgentsPortTokens.skillVersions),
     ...repositorySources, repositoryPlaceholder: repositoryEgress.placeholder,
@@ -288,19 +301,11 @@ export async function createManagedNodeRuntime(
   const sessionSandboxes = new NodeSessionSandboxes({
     tracer: foundation.tracer,
     ...(components.sessionSandboxAdapter === undefined ? {} : { adapter: components.sessionSandboxAdapter }),
-    ...(foundation.sessionSandboxProvider === undefined ? {} : { provider: foundation.sessionSandboxProvider }),
     sql, snapshotIntervalMs: sandboxSnapshotIntervalMs(config.sandbox.environment.SANDBOX_SNAPSHOT_INTERVAL_MS),
     info: (message, { workspaceId, session }) => logger.info({ op: "main-node.session_sandbox", workspaceId, sessionId: session.id }, message),
     images: config.sandbox.images,
-    createV1: createManagedSandboxBuilder({
-      capabilities: components.sandbox.capabilities,
-      images: config.sandbox.images,
-      workdir: (sessionId) => join(config.paths.sandboxWorkdir, sessionId),
-      build: buildSandbox,
-    }),
     ...(environmentCache === undefined ? {} : { environmentCache }),
     sessionWarning: ({ workspaceId, session }, source, message) => managedRuntimeDriver.publishSessionWarning({ workspaceId, sessionId: session.id, source, message }),
-    ...(config.workspace.sandboxLeaseTtlMs === undefined ? {} : { v1LeaseTtlMs: config.workspace.sandboxLeaseTtlMs }),
     storage: createNodeSessionStorage({
       memoryStoreMode,
       memories: managedMemoriesFor,
@@ -314,20 +319,30 @@ export async function createManagedNodeRuntime(
     }),
     substitutions: (context) => repositoryEgress.substitutions(context, () => managedCredentialResolver),
     token: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgress(attempt, harness, sandbox),
+    credential: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgressCredential(attempt, harness, sandbox),
     relay: () => !platformRootSecret || !config.http.publicBaseUrl ? null
       : { issue: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgress(attempt, harness, sandbox), endpoint: config.http.publicBaseUrl },
     isFenceActive: isManagedSessionExecutionFenceActive,
     idlePauseMs: sandboxIdlePauseMs(config.sandbox.environment.SANDBOX_IDLE_PAUSE_MS),
-    warmAtCreate: config.workspace.strategy !== "checkpoint_restore", mountOutputsAtCreate: sharedSessionOutputs === undefined && components.sandbox.capabilities?.mountsFixedAtCreate === true,
+    warmAtCreate: config.workspace.strategy !== "checkpoint_restore",
     warn: nodeSessionSandboxWarning(sql, logger, foundation.dialect),
   });
+  const managedToolRequestStore = new SqlToolRequestStore(sql, { dialect: foundation.dialect });
+  const buildExecutableManagedTools = async ({ workspaceId, session, environment, sandbox, toolName }: { workspaceId: string; session: Parameters<typeof toLegacyHarnessAgentConfig>[0]; environment: Parameters<typeof toLegacyHarnessEnvironmentConfig>[0]; sandbox: Parameters<typeof buildTools>[1]; toolName?: string }) => {
+    const rawAgent = toLegacyHarnessAgentConfig(session);
+    const attachMcp = shouldAttachWorkerMcp(toolName);
+    const agent = attachMcp ? rawAgent : { ...rawAgent, mcp_servers: [] };
+    const [creds, auxiliary, codeMode] = await Promise.all([resolveNodeModelCreds(workspaceId, agent.model), resolveNodeManagedAuxiliaryToolModel(session, (m) => buildNodeLanguageModel(workspaceId, m)), getNodeCodemodeRuntime()]);
+    return buildTools(agent, sandbox, { ANTHROPIC_API_KEY: creds.apiKey, ANTHROPIC_BASE_URL: creds.baseURL, toMarkdown: toMarkdownProvider, tenantId: workspaceId, sessionId: session.id, ...(attachMcp ? { mcpBinding: nodeMcpProxyBinding } : {}), environmentConfig: toLegacyHarnessEnvironmentConfig(environment), auxModel: auxiliary?.model, auxModelInfo: auxiliary?.modelInfo, auxProviderOptions: auxiliary?.providerOptions, codeMode }, { enforcePermissions: false, targetToolName: toolName });
+  };
   const managedRuntimeRunner = new DefaultNodeManagedSessionRunner({
-    backgroundPiSandbox: true,
+    backgroundSandbox: true,
     ...(workspaceCheckpoints === undefined ? {} : { workspaceCheckpoints }),
     ...(config.workspace.sandboxLeaseTtlMs === undefined
       ? {}
       : { sandboxLease: { ttlMs: config.workspace.sandboxLeaseTtlMs } }),
     isExecutionFenceActive: isManagedSessionExecutionFenceActive,
+    toolDispatch: { store: managedToolRequestStore, parkAfterEnqueue: true, onEnqueued: () => { managedToolWorker.wake(); }, cancelSession: async (scope) => { await managedToolWorker.cancelSession(scope); } },
     subagentThreads: new SqlSessionThreadStore(sql),
     subagentPolicy: ({ session }) => nodeOpenAISubagentPolicy(session, openAIAgentsSecrets),
     resolveSubagentSession: async ({ session, request }) => {
@@ -335,48 +350,11 @@ export async function createManagedNodeRuntime(
       if (saved) return openAISubagentSession(session, request);
       return resolveManagedSubagentSession(session, request);
     },
-    confirmedTools: new NodeManagedConfirmedToolExecutor({
-      buildExecutableTools: async ({ workspaceId, session, environment, sandbox }) => {
-        const agent = allowAllLegacyHarnessTools(
-          toLegacyHarnessAgentConfig(session),
-        );
-        const creds = await resolveNodeModelCreds(workspaceId, agent.model);
-        const auxiliary = await resolveNodeManagedAuxiliaryToolModel(
-          session,
-          (model) => buildNodeLanguageModel(workspaceId, model),
-        );
-        return buildTools(agent, sandbox, {
-          ANTHROPIC_API_KEY: creds.apiKey,
-          ANTHROPIC_BASE_URL: creds.baseURL,
-          toMarkdown: toMarkdownProvider,
-          tenantId: workspaceId,
-          sessionId: session.id,
-          mcpBinding: nodeMcpProxyBinding,
-          environmentConfig: toLegacyHarnessEnvironmentConfig(environment),
-          auxModel: auxiliary?.model,
-          auxModelInfo: auxiliary?.modelInfo,
-          auxProviderOptions: auxiliary?.providerOptions,
-        }, { enforcePermissions: false });
-      },
-    }),
+    confirmedTools: new NodeManagedConfirmedToolExecutor({ buildExecutableTools: buildExecutableManagedTools }),
     outcomes: new NodeManagedOutcomeEvaluator({
       buildModel: ({ workspaceId, session }) =>
         buildNodeLanguageModel(workspaceId, session.agent.model),
-      judge: async ({ model, system, prompt, abortSignal }) => {
-        const result = await generateText({
-          model,
-          system,
-          prompt,
-          abortSignal,
-        });
-        return {
-          text: result.text,
-          usage: {
-            inputTokens: result.usage.inputTokens ?? 0,
-            outputTokens: result.usage.outputTokens ?? 0,
-          },
-        };
-      },
+      modelStep: runNodeOutcomeModelStep,
       rubricFiles: (workspaceId) => ({
         read: async ({ fileId }) => {
           const download = await managedPlatform
@@ -473,10 +451,10 @@ export async function createManagedNodeRuntime(
     },
     buildTools: async ({ workspaceId, session, environment, sandbox, subagents, delegateToAgent }) => {
       const agent = toLegacyHarnessAgentConfig(session);
-      // ACP owns its tool clients inside the sandbox; do not eagerly open
-      // a second host-side MCP connection or resolve unrelated tool models.
+      // ACP owns its tool clients inside the sandbox; do not eagerly open a second host-side MCP connection or resolve unrelated tool models.
       if (agent.harness === "acp-sandbox") return {};
       const creds = await resolveNodeModelCreds(workspaceId, agent.model);
+      const mainModel = await buildNodeLanguageModel(workspaceId, agent.model);
       const auxiliary = await resolveNodeManagedAuxiliaryToolModel(
         session,
         (model) => buildNodeLanguageModel(workspaceId, model),
@@ -493,6 +471,7 @@ export async function createManagedNodeRuntime(
         auxModelInfo: auxiliary?.modelInfo,
         auxProviderOptions: auxiliary?.providerOptions,
         codeMode: await getNodeCodemodeRuntime(),
+        ...mainModelToolOptions(mainModel, typeof agent.model === "string" ? agent.model : agent.model.id, typeof agent.model === "string" ? undefined : agent.model.provider_options),
         delegateToAgent,
       });
       if (subagents && (await readManagedSessionMappingMetadata(session, openAIAgentsSecrets))?.agent.multi_agent?.enabled) {
@@ -512,8 +491,7 @@ export async function createManagedNodeRuntime(
           if (ctx.agent.harness === "acp-sandbox") await harness.onSessionInit?.(ctx, ctx.runtime);
           await harness.run(ctx);
         } finally {
-          // A Node execution owns this process; retain native state for the
-          // next attempt but never retain a process with an expired bearer.
+          // Retain native state for the next attempt, never an expired bearer.
           if (ctx.agent.harness === "acp-sandbox") await harness.dispose?.("shutdown");
         }
       },
@@ -557,16 +535,14 @@ export async function createManagedNodeRuntime(
       });
       const rawSystemPrompt = input.session.agent.system ?? "";
       const assemblySkills = agentUsesAssemblySkillMount(agent);
-      const skillMounts = assemblySkills
-        ? await resolveNodeManagedSkillMounts(
-          input.session,
-          managedPlatform
-            .app({ workspaceId: input.workspaceId })
-            .port(managedAgentsPortTokens.skillVersions),
-        )
-        : undefined;
-      const { facts: resourceFacts, reminders } = await sessionTurnResourceGuidance({ sandbox: input.runtime.sandbox,
-        skills: assemblySkills ? [] : preparedNodeManagedSkillFacts(input.runtime.sandbox), memoryStores: nodeManagedMemoryFacts(input.session) });
+      const skillVersions = managedPlatform.app({ workspaceId: input.workspaceId }).port(managedAgentsPortTokens.skillVersions);
+      const skillMounts = assemblySkills ? await resolveNodeManagedSkillMounts(input.session, skillVersions) : undefined;
+      const { facts: resourceFacts, reminders } = await sessionTurnResourceGuidance({
+        sandbox: nodeManagedGuidanceSandbox(input.runtime.sandbox),
+        skills: assemblySkills ? [] : await resolveNodeManagedTurnSkillFacts(input.session, input.runtime.sandbox, skillVersions),
+        memoryStores: nodeManagedMemoryFacts(input.session),
+        mcpReceipts: acpSessionMcpReceiptsFact({ harness: agent.harness, mcpServers: agent.mcp_servers, adapters: mcpReceiptStore.adapters.map((a) => a.id) }),
+      });
       const platformReminders = [...reminders, ...buildNodeManagedAppendablePromptReminders(input.session)];
       const feishuTools = await resolveFeishuAgentTools(input.session.id);
       return {
@@ -602,6 +578,14 @@ export async function createManagedNodeRuntime(
   });
 
   const managedRuntimeReaders = createSqlSessionRuntimeReaders(sql);
+  const managedToolWorker = createManagedNodeToolWorker({
+    store: managedToolRequestStore, workerId: `${config.execution.ownerId}:tool-worker`,
+    context: managedRuntimeReaders.executionContext,
+    executeInSandbox: (input) => managedRuntimeRunner.executeToolWithSandbox(input),
+    buildExecutableTools: buildExecutableManagedTools, disposeTools,
+    sendSessionEvents: (workspaceId, command) => managedSessionsComposition.portsFor(workspaceId).sessionEvents.sendSessionEvents(command),
+    logger,
+  });
   disposables.add("sandbox_orphan_reclaim", sessionSandboxes.startOrphanReclaim(config.sandbox.environment.SANDBOX_ORPHAN_RECLAIM_MS, async (labels) => (await managedRuntimeReaders.executionContext.find(labels))?.session ?? null, logger,
     { compareRecordedHandle: config.workspace.strategy !== "checkpoint_restore" }));
   const managedRuntimeEngine = new ApplicationBackedNodeManagedSessionRuntimeEngine({
@@ -621,29 +605,52 @@ export async function createManagedNodeRuntime(
     projectionFor: (workspaceId) =>
       new SessionRuntimeProjectionApplicationService({
         workspaceId,
-        persistence: new SqlSessionRuntimeProjectionPersistence(sql, { dialect: foundation.dialect }),
+        persistence: managedSessionsComposition.runtimeProjection,
       }),
     eventProcessing: {
       storeFor: () => new SqlSessionEventPersistence(sql,{dialect:foundation.dialect}),
     },
   });
+  let managedSessionExecutionWorkerRef: NodeSessionExecutionWorker | undefined;
+  const sessionWakeupRuntime = await resolveNodeSessionWakeupRuntime({
+    config: config.sessionWakeupQueue, database: config.database, realtime: config.realtime,
+    dialect: foundation.dialect, sql, ownerId: config.execution.ownerId, concurrency: config.execution.concurrency,
+    coordinator: managedSessionExecutionCoordinator,
+    excludeAttemptIds: () => [...(managedSessionExecutionWorkerRef?.activeAttemptIds() ?? [])],
+    injected: components.sessionWakeupQueue, metrics: foundation.metrics, logger,
+  });
+  disposables.add("session_wakeup_runtime", () => sessionWakeupRuntime.stop());
   const managedSessionExecutionWorker = new NodeSessionExecutionWorker({
     coordinator: managedSessionExecutionCoordinator,
     context: managedRuntimeReaders.executionContext,
-    runtime: createNodeSessionExecutionRuntime(managedRuntimeDriver, (input) => managedRuntimeRunner.cancel(input)),
+    runtime: createNodeSessionExecutionRuntime(managedRuntimeDriver, (input) => managedRuntimeRunner.cancel(input), (input) => managedRuntimeRunner.cleanupAttempt(input)),
     ownerId: config.execution.ownerId,
     clock: { now: () => new Date() },
     ids: { nextAttemptId: () => `attempt_${nanoid()}` },
     leaseTtlMs: config.execution.leaseTtlMs,
     progressTimeoutMs: config.execution.progressTimeoutMs,
     maxConcurrent: config.execution.concurrency,
+    ...(sessionWakeupRuntime.wakeupQueue !== undefined ? { wakeupQueue: sessionWakeupRuntime.wakeupQueue } : {}),
+    ...(sessionWakeupRuntime.outboxStore !== undefined ? { wakeupOutbox: sessionWakeupRuntime.outboxStore } : {}),
+    wakeupMetrics: sessionWakeupRuntime.wakeupMetrics,
     eventProcessing: {
+      realtime: managedSessionRealtime,
       storeFor: () => new SqlSessionEventPersistence(sql,{dialect:foundation.dialect}),
+    },
+    onSessionCancelled: async ({ workspaceId, sessionId, laneId }) => {
+      await managedToolWorker.cancelSession({ workspaceId, sessionId, ...(laneId !== undefined ? { sessionThreadId: laneId } : {}) });
     },
     onError: (err) => logger.error(
       { err, op: "main-node.session_execution.background_failed" },
       "managed Session execution background operation failed",
     ),
+  });
+  managedSessionExecutionWorkerRef = managedSessionExecutionWorker;
+  const managedSessionExecutionReconciler = createNodeExecutionReconciler({
+    ownerId: config.execution.ownerId, sql, coordinator: managedSessionExecutionCoordinator,
+    driver: managedRuntimeDriver, runner: managedRuntimeRunner,
+    lifecycle: components.sessionSandboxAdapter?.adapter.lifecycle,
+    intervalMs: config.execution.reconcileIntervalMs, logger,
   });
   const managedSessionRuntime = new NodeManagedSessionRuntimeAdapter(
     managedRuntimeDriver,
@@ -711,18 +718,15 @@ export async function createManagedNodeRuntime(
     ? null
     : secrets.cipherFor("managed.sessions.resources");
   if (foundation.dialect === "mysql") await ensureMysqlWorkInputsSchema(sql);
+  // Positive-only LRU cache for hot-path opaque Work bearer auth (#561; 30s TTL).
+  const managedEnvironmentWorkTokenCache = new EnvironmentWorkTokenCache();
   const managedSessionsComposition = new SqlManagedSessionsComposition({
     client: sql,
     workInputs: { sourcePositionsValidated: true, dialect: foundation.dialect },
-    // Same shared admission policy as Cloudflare. Self-hosted Node has no
-    // rate-limit, quota or billing adapters, so every create is admitted,
-    // except Vault sandbox credentials without the forwarder gateway (400).
-    admission: new SandboxCredentialAdmission(new SessionCreateAdmissionService({ clock: { now: () => new Date() } }), {
-      substitutes: () => sessionSandboxes.credentialEgress(),
-      credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope),
-    }),
+    onSessionChanged: ({ workspaceId, sessionId }) => managedEnvironmentWorkTokenCache.invalidateSession(workspaceId, sessionId),
+    admission: createNodeSessionAdmission({ substitutes: () => sessionSandboxes.credentialEgress(), credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope), envNames: (scope) => managedCredentialResolver.sandboxEnvNames(scope), networkEnforcement: () => sessionSandboxes.networkEnforcement(), providerName: () => sessionSandboxes.providerName(), environments: nodeManagedEnvironments, sql, usage: config.usage, workspaceUsageSource: components.workspaceUsageSource, customAdmission: components.sessionCreateAdmission, logger }),
     executionOutbox: true,
-    environments: nodeManagedEnvironments,
+    agents: managedAgentsPersistence, environments: nodeManagedEnvironments,
     lifecycle: managedSessionLifecycle,
     runtime: managedSessionRuntime,
     eventDispatch: EnvironmentAwareSessionEventDispatchRouter.forWorkspace(managedSessionRuntime, managedEnvironmentWorkEnqueuerFor),
@@ -800,47 +804,28 @@ export async function createManagedNodeRuntime(
       };
     },
   };
-  const managedEnvironmentWorkSessionTokenCrypto = secrets === null
-    ? null
-    : secrets.cipherFor("managed.environment-work.session-token");
-  const managedEnvironmentWorkCredentials =
-    managedEnvironmentWorkSessionTokenCrypto === null
-      ? {
-          issue: async () => ({
-            type: "rejected" as const,
-            message: "PLATFORM_ROOT_SECRET is required for managed Environment Work credentials",
-          }),
-          bindToClaim: async () => {
-            throw new Error(
-              "PLATFORM_ROOT_SECRET is required for managed Environment Work credentials",
-            );
-          },
-        }
-      : new SealedEnvironmentWorkSessionCredentialIssuer({
-          crypto: managedEnvironmentWorkSessionTokenCrypto,
-          now: () => new Date(),
-          ...(config.http.publicBaseUrl !== undefined && {
-            apiBaseUrl: config.http.publicBaseUrl,
-          }),
-        });
+  const managedEnvironmentWorkSessionTokenCrypto = secrets === null ? null : secrets.cipherFor("managed.environment-work.session-token");
+  const managedEnvironmentWorkCredentials = managedEnvironmentWorkCrypto === null
+    ? {
+        issue: async () => ({ type: "rejected" as const, message: "PLATFORM_ROOT_SECRET is required for managed Environment Work credentials" }),
+        bindToClaim: async () => { throw new Error("PLATFORM_ROOT_SECRET is required for managed Environment Work credentials"); },
+      }
+    : new EnvironmentWorkSessionTokenIssuer({ now: () => new Date(), ...(config.http.publicBaseUrl !== undefined && { apiBaseUrl: config.http.publicBaseUrl }) });
   const managedEnvironmentWebhookUrl = config.managedWebhooks.url;
-  const managedEnvironmentWebhookKey =
-    config.managedWebhooks.signingKey;
-  const managedEnvironmentWebhook =
-    managedEnvironmentWebhookUrl !== undefined
-    && managedEnvironmentWebhookKey !== undefined
-      ? new StandardWebhookEnvironmentWorkWakeup({
-          endpoint: managedEnvironmentWebhookUrl,
-          signingKey: managedEnvironmentWebhookKey,
-          organizationId: ({ workspaceId }) =>
-            config.managedWebhooks.organizationId ?? workspaceId,
-          nextEventId: () => `whe_${nanoid()}`,
-        })
-      : null;
-  const managedEnvironmentWorkStore = new SqlEnvironmentWorkStore(
-    sql,
-    managedEnvironmentWorkCipher,
-  );
+  const managedEnvironmentWebhookKey = config.managedWebhooks.signingKey;
+  const managedEnvironmentWebhook = managedEnvironmentWebhookUrl !== undefined && managedEnvironmentWebhookKey !== undefined
+    ? new StandardWebhookEnvironmentWorkWakeup({
+        endpoint: managedEnvironmentWebhookUrl, signingKey: managedEnvironmentWebhookKey,
+        organizationId: ({ workspaceId }) => config.managedWebhooks.organizationId ?? workspaceId,
+        nextEventId: () => `whe_${nanoid()}`,
+      })
+    : null;
+  const managedEnvironmentWorkStore = new SqlEnvironmentWorkStore(sql, managedEnvironmentWorkCipher, {
+    onMutate: ({ workspaceId, workId, sessionId }) => {
+      managedEnvironmentWorkTokenCache.invalidateWork(workspaceId, workId);
+      if (sessionId !== null) managedEnvironmentWorkTokenCache.invalidateSession(workspaceId, sessionId);
+    },
+  });
   function managedEnvironmentWorkEnqueuerFor(
     workspaceId: string,
   ) {
@@ -1046,13 +1031,15 @@ export async function createManagedNodeRuntime(
     log: { warn: (fields, message) => logger.warn(fields, message) },
     ...(platformRootSecret ? { placeholders: createVaultPlaceholders(platformRootSecret) } : {}),
   }, capSpecs);
+  const nodeEgressNetworkingPolicy = createNodeEgressNetworkingPolicyResolver({ findExecutionContext: (scope) => managedRuntimeReaders.executionContext.find(scope) });
   const managedCredentialEgressRoutes = buildCredentialEgressRoutes(() => {
-    if (!platformRootSecret) throw new Error("Credential relay is not configured");
+    if (!platformRootSecret || managedEgressCaCrypto === null) throw new Error("Credential relay is not configured");
     return createCredentialEgressRelay({
       credentials: repositoryEgress.relayCredentials(managedCredentialResolver),
+      networkingPolicy: nodeEgressNetworkingPolicy,
       authenticate: authorization => authenticateSandboxEgress(managedAcpCapabilities.tokens, authorization),
-      send: sendDirectHttps,
-      log: { warn: (fields, message) => logger.warn(fields, message) },
+      egressCaCipher: managedEgressCaCrypto, signRateLimit: egressSignRateLimit, send: sendDirectHttps,
+      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
     });
   });
   // One managed platform graph per process. Every official application
@@ -1266,18 +1253,22 @@ export async function createManagedNodeRuntime(
   return {
     managedCredentialEgressRoutes,
     mcpProxyPorts,
+    mcpReceiptStore,
     inferenceProxyPorts,
     managedAcpCapabilities,
     managedRuntimeRunner,
     managedRuntimeReaders,
     managedSessionExecutionWorker,
+    managedSessionWakeupOutboxPublisher: sessionWakeupRuntime.outboxPublisher,
+    sessionWakeupQueueDescription: sessionWakeupRuntime.description,
+    managedSessionExecutionReconciler,
+    managedToolWorker,
     managedSessionExecutionCoordinator,
     managedSessionRealtime,
     managedSessionRuntimeStream,
     nodeSessionLifecycleHooks,
     managedSessionsComposition,
-    managedEnvironmentWorkSessionTokenCrypto,
-    managedEnvironmentWorkStore,
+    managedEnvironmentWorkSessionTokenCrypto, managedEnvironmentWorkStore, managedEnvironmentWorkTokenCache, managedEnvironmentWebhook,
     sessionSandboxes,
     managedDeploymentsRoutes,
     managedDeploymentRunsRoutes,

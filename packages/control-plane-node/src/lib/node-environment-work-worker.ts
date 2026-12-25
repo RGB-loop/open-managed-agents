@@ -6,9 +6,9 @@ import { observeWorkOperation, type WorkOperationObservation } from "./work-oper
 import { createDispatchedManagedEnvironmentWorker, type ManagedEnvironmentWorker } from "@open-managed-agents/managed-runtime-host";
 import type { SandboxManagedProcessHandle } from "@open-managed-agents/sandbox";
 import { toPolledEnvironmentWorkResponse } from "@open-managed-agents/managed-agents-api";
-import type { EnvironmentWorkApplicationPort } from "@open-managed-agents/managed-agents-application";
+import { recoverClaimableWorkWakeups, type EnvironmentWorkApplicationPort, type EnvironmentWorkWakeupPort } from "@open-managed-agents/managed-agents-application";
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
-import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
+import { environmentWorkSecretMatchesToken, sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import { parseInstalledHarnesses } from "@open-managed-agents/acp-runtime/installed-harnesses";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { clearEnvironmentWorkToken, environmentWorkSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
@@ -41,7 +41,11 @@ export function createNodeEnvironmentWorkWorker(input: {
   config: NodeConfig;
   work: EnvironmentWorkStore;
   application(workspaceId: string): EnvironmentWorkApplicationPort;
-  recovery?: { recoverSchedulingPage(input: { limit: number; after?: { workspaceId: string; sessionId: string }; onError(error: unknown): void }): Promise<{ next: { workspaceId: string; sessionId: string } | null }> };
+  recovery?: {
+    recoverSchedulingPage(input: { limit: number; after?: { workspaceId: string; sessionId: string }; onError(error: unknown): void }): Promise<{ next: { workspaceId: string; sessionId: string } | null }>;
+    hasPendingWork?(input: { workspaceId: string; sessionId: string }): Promise<boolean>;
+  };
+  wakeup?: EnvironmentWorkWakeupPort | null;
   sandboxes: NodeSessionSandboxes;
   capabilities: ReturnType<typeof createNodeManagedAcpCapabilities>;
   onError(error: unknown): void;
@@ -152,6 +156,17 @@ export function createNodeEnvironmentWorkWorker(input: {
       recoverAfterMs = Date.now() + 30_000;
       const page = await input.recovery.recoverSchedulingPage({ limit: 20, after: recoveryAfter, onError: error => input.onError(error) });
       recoveryAfter = page.next ?? undefined;
+      if (input.wakeup && input.work.listClaimableWakeups && input.recovery.hasPendingWork) {
+        await recoverClaimableWorkWakeups({
+          store: input.work,
+          wakeup: input.wakeup,
+          clock: { now: () => new Date() },
+          reclaimOlderThanMs,
+          limit: 20,
+          sessionNeedsRecovery: scope => input.recovery!.hasPendingWork!(scope),
+          onError: error => input.onError(error),
+        });
+      }
     }
     if (command === undefined || origin === undefined) return;
     // The sweeper never holds a slot's handoff while it waits on kill/status
@@ -202,7 +217,7 @@ export function createNodeEnvironmentWorkWorker(input: {
               return traceSandboxOperation(input.tracer, "work.dispatch", { "session.id": delivery.sessionId, "work.id": delivery.workId }, async dispatchSpan => {
                 const capability = managedMcpProxyFromWorkEnvironment({ ANTHROPIC_BASE_URL: origin, ANTHROPIC_WORK_SECRET: work.secret ?? undefined });
                 const stored = await input.work.find(delivery);
-                if (!capability || !stored?.claim || stored.work.environmentId !== scope.environmentId || stored.secret.sessionsToken !== capability.sessionsToken || capability.gatewayBaseUrl !== origin) throw new Error("Work delivery rejected");
+                if (!capability || !stored?.claim || stored.work.environmentId !== scope.environmentId || !(await environmentWorkSecretMatchesToken(stored.secret, capability.sessionsToken)) || capability.gatewayBaseUrl !== origin) throw new Error("Work delivery rejected");
                 const generation = stored.claim.generation;
                 dispatchSpan.setAttribute("execution.generation", generation);
                 const observed = <T>(operation: string, run: () => Promise<T>) => traceSandboxOperation(input.tracer, `work.dispatch.${operation}`, {
@@ -211,7 +226,7 @@ export function createNodeEnvironmentWorkWorker(input: {
                 let holderHash: string | undefined;
                 const current = async (includeStopping = false) => {
                   const row = await input.work.find(delivery);
-                  return !signal.aborted && row?.claim?.generation === generation && row.claim.workerId === stored.claim!.workerId && row.secret.sessionsToken === capability.sessionsToken
+                  return !signal.aborted && row?.claim?.generation === generation && row.claim.workerId === stored.claim!.workerId && (await environmentWorkSecretMatchesToken(row.secret, capability.sessionsToken))
                     && row.work.data.type === "session" && row.work.data.id === delivery.sessionId
                     && (includeStopping ? ["queued", "starting", "active", "stopping"] : ["queued", "starting", "active"]).includes(row.work.state)
                     && Date.parse(row.claim.claimedAt) + row.heartbeatTtlSeconds * 1000 > Date.now();
@@ -249,7 +264,13 @@ export function createNodeEnvironmentWorkWorker(input: {
                   // attach, or allocation of the replacement runtime.
                   const claim = { ...delivery, generation };
                   const sandbox = input.sandboxes.build({ workspaceId: scope.workspaceId, session, environment: pinnedEnvironment,
-                    workAuthority: { attempt: environmentWorkSandboxTokenRef(claim), isCurrent: owned, holderHash: () => holderHash, token: physical => input.capabilities.issueWork(claim, session.agent.openma?.harness, physical) },
+                    workAuthority: {
+                      attempt: environmentWorkSandboxTokenRef(claim),
+                      isCurrent: owned,
+                      holderHash: () => holderHash,
+                      token: physical => input.capabilities.issueWork(claim, session.agent.openma?.harness, physical),
+                      credential: physical => input.capabilities.issueWorkCredential(claim, session.agent.openma?.harness, physical),
+                    },
                   });
                   await observed("sandbox-open", () => sandbox.open());
                   if (!await current()) throw new Error("Work claim lost before bootstrap");

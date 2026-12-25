@@ -29,6 +29,9 @@ CREATE TABLE managed_environment_work (
   state text NOT NULL,
   created_at integer NOT NULL,
   sandbox_token_hashes text,
+  sealed_egress_ca text,
+  work_token_hash text,
+  work_token_expires_at integer,
   runtime_publication_json text,
   PRIMARY KEY (workspace_id, id)
 );

@@ -5,10 +5,15 @@ import type {
   EnvironmentSessionWorkEnqueuerPort,
   StopEnvironmentSessionWork,
   StopEnvironmentSessionWorkResult,
-} from "./enqueuer";
-import type { EnvironmentWorkSessionCredentialIssuerPort } from "./credential-issuer";
-import type { EnvironmentWorkWakeupPort } from "./wakeup";
-import type { EnvironmentWorkStore } from "@open-managed-agents/environment-work-store";
+} from "@open-managed-agents/managed-agents-ports/environment-work/enqueuer";
+import type { EnvironmentWorkSessionCredentialIssuerPort } from "@open-managed-agents/managed-agents-ports/environment-work/credential-issuer";
+import type { EnvironmentWorkWakeupPort } from "@open-managed-agents/managed-agents-ports/environment-work/wakeup";
+import {
+  applyEnvironmentWorkItemRecord,
+  toEnvironmentWorkItemRecord,
+  transitionEnvironmentWorkStop,
+  type EnvironmentWorkStore,
+} from "@open-managed-agents/environment-work-store";
 
 export interface EnvironmentWorkEnqueuerServiceDependencies {
   workspaceId: string;
@@ -98,7 +103,7 @@ export class EnvironmentWorkEnqueuerService
     return { type: "queued", work: inserted.work };
   }
 
-  async interruptTarget(input: { workspaceId: string; session: import("../domain/session").Session }): Promise<string | null> {
+  async interruptTarget(input: { workspaceId: string; session: import("@open-managed-agents/managed-agents-ports/domain/session").Session }): Promise<string | null> {
     if (input.workspaceId !== this.dependencies.workspaceId) throw new Error("Environment Work workspace mismatch");
     const current = await this.dependencies.store.findActiveSession({ workspaceId: input.workspaceId, sessionId: input.session.id });
     return current?.work.environmentId === input.session.environmentId ? current.work.id : null;
@@ -137,24 +142,27 @@ export class EnvironmentWorkEnqueuerService
       if (current.work.state === "stopping" || current.work.state === "stopped") {
         return { type: "stopped", work: current.work };
       }
-      const timestamp = this.dependencies.clock.now().toISOString();
-      const stopsImmediately = current.work.state === "queued";
+      const stopped = transitionEnvironmentWorkStop(
+        toEnvironmentWorkItemRecord(this.dependencies.workspaceId, current),
+        {
+          nowMs: this.dependencies.clock.now().getTime(),
+          force: false,
+        },
+      );
+      if (!stopped.ok) {
+        return { type: "stopped", work: current.work };
+      }
       const replaced = await this.dependencies.store.replace({
         workspaceId: this.dependencies.workspaceId,
         environmentId: current.work.environmentId,
         workId: current.work.id,
         expectedRevision: current.revision,
-        next: {
-          work: {
-            ...current.work,
-            state: stopsImmediately ? "stopped" : "stopping",
-            stopRequestedAt: current.work.stopRequestedAt ?? timestamp,
-            ...(stopsImmediately && { stoppedAt: timestamp }),
-          },
+        next: applyEnvironmentWorkItemRecord(stopped.item, {
+          work: current.work,
           secret: current.secret,
-          claim: stopsImmediately ? null : current.claim,
+          claim: current.claim,
           heartbeatTtlSeconds: current.heartbeatTtlSeconds,
-        },
+        }),
       });
       if (replaced.type === "not_found") return { type: "not_found" };
       if (replaced.type === "revision_conflict") {

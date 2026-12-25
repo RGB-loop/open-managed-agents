@@ -1,9 +1,7 @@
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { parse } from "acorn";
 import { transform } from "esbuild";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const { parse } = createRequire(import.meta.resolve("vitest"))("acorn");
 
 beforeEach(() => vi.resetModules());
 
@@ -48,17 +46,9 @@ async function initializeFrom(relativePath: string, ids?: string[]) {
 
 const callers = [
   "integration/session-harness.test.ts",
-  "integration/api.test.ts",
-  "integration/research.test.ts",
-  "integration/parity.test.ts",
-  "integration/cross-resource.test.ts",
   "integration/trajectory-route.test.ts",
-  "integration/error-edge-cases.test.ts",
-  "integration/files.test.ts",
-  "integration/features.test.ts",
   "integration/evals-route.test.ts",
   "integration/recovery-do.test.ts",
-  "integration/stress.test.ts",
   "integration/long-idle-recovery.test.ts",
   "integration/schedule-wakeup.test.ts",
 ];
@@ -87,18 +77,6 @@ describe("CF test harness registration composition", () => {
     await initializeFrom("test-worker.ts");
     await expect(initializeFrom("unit/unit.test.ts", ["noop"])).resolves.toBeUndefined();
     await expect(initializeFrom("unit/unit.test.ts", ["noop"])).resolves.toBeUndefined();
-  });
-
-  it("preserves the features fixed reply separately from the worker echo", async () => {
-    await initializeFrom("test-worker.ts");
-    await initializeFrom("integration/features.test.ts");
-    const { resolveHarness } = await import("@open-managed-agents/agent-harness");
-    for (const [id, text] of [["echo-test", "echo: hello"], ["features-echo-test", "echo reply"]]) {
-      const events: unknown[] = [];
-      await resolveHarness(id).run({ userMessage: { content: [{ type: "text", text: "hello" }] },
-        runtime: { broadcast: (event: unknown) => events.push(event) } } as never);
-      expect(events).toEqual([{ type: "agent.message", content: [{ type: "text", text }] }]);
-    }
   });
 
   it("keeps multi-message behavior and rejects direct duplicate registration", async () => {

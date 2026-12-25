@@ -34,6 +34,9 @@ export interface NodeManagedSessionOutputCollectorDependencies {
   outputsRoot: string;
   isFenceActive(fence: SessionExecutionFence): Promise<boolean>;
   shared?: NodeSharedSessionOutputs;
+  /** Allow the Node-local collector to persist provider-local files when the
+   * provider does not expose a native output mount. */
+  localProviderOutputs?: boolean;
 }
 
 function assertSafeId(label: string, value: string): void {
@@ -113,7 +116,7 @@ export class NodeManagedSessionOutputCollector {
       throw new Error("Work output claim lost or scope mismatch");
     }
     await this.collect({ workspaceId: input.workspaceId, sessionId: input.session.id,
-      sandbox: input.sandbox, runtimeGeneration: input.runtimeGeneration, workAuthority: input.workAuthority });
+      sandbox: input.sandbox, runtimeGeneration: input.runtimeGeneration, workAuthority: input.workAuthority, skipEntryAuthorityCheck: true });
   }
 
   async synchronize(input: SynchronizeNodeManagedSessionOutputs): Promise<void> {
@@ -122,7 +125,7 @@ export class NodeManagedSessionOutputCollector {
 
   private async collect(input: SynchronizeNodeManagedSessionOutputs | {
     workspaceId: string; sessionId: string; sandbox: SandboxExecutor; runtimeGeneration: string;
-    workAuthority: NodeWorkStorageInput["workAuthority"];
+    workAuthority: NodeWorkStorageInput["workAuthority"]; skipEntryAuthorityCheck?: boolean;
   }): Promise<void> {
     const outputMount = input.sandbox as SandboxExecutor &
       Partial<SandboxSessionOutputMountPort>;
@@ -130,14 +133,14 @@ export class NodeManagedSessionOutputCollector {
       ? outputMount.sessionOutputMountCapabilities()
       : null;
     if (this.dependencies.shared === undefined && capabilities?.durability === "durable") return;
-    if (this.dependencies.shared === undefined && capabilities?.durability !== "best_effort") {
+    if (this.dependencies.shared === undefined && !this.dependencies.localProviderOutputs && capabilities?.durability !== "best_effort") {
       throw new Error("Sandbox does not expose collectable Session outputs");
     }
     if (input.sandbox.readFileBytes === undefined) {
       throw new Error("Sandbox cannot read provider-local Session outputs");
     }
     if ("workAuthority" in input) {
-      if (!await input.workAuthority.isCurrent()) throw new Error("Work output claim lost");
+      if (!input.skipEntryAuthorityCheck && !await input.workAuthority.isCurrent()) throw new Error("Work output claim lost");
     } else await this.assertFence(input.executionFence);
 
     assertSafeId("workspace id", input.workspaceId);

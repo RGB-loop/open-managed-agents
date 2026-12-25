@@ -13,24 +13,28 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxFactory,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
+  type FullHarnessSandboxPort,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxManagedProcessHandle,
+  type SandboxManagedProcessSpec,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
-import { rejectSandboxImageSelection } from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { Readable, Writable } from "node:stream";
 
-const providerName = "sprites";
+export const SPRITES_PROVIDER = "sprites";
+const providerName = SPRITES_PROVIDER;
 const keepAliveTaskName = "openma-runtime";
 const processLockPath = "/run/openma-managed-agent.lock";
 
@@ -61,6 +65,7 @@ export interface SpriteSdkPort {
   readonly name: string;
   readonly id?: string;
   status?: string;
+  createdAt?: Date;
   labels: string[];
   filesystem(workingDir?: string): SpriteFilesystemPort;
   execFileHTTP(
@@ -111,6 +116,7 @@ export interface SpritesClientPort {
   getSprite(name: string): Promise<SpriteSdkPort>;
   createSprite(name: string, options?: SpritesCreateOptions): Promise<SpriteSdkPort>;
   deleteSprite(name: string): Promise<void>;
+  listAllSprites?(prefix?: string): Promise<SpriteSdkPort[]>;
 }
 
 type SafeCreateOptions = Omit<SpritesCreateOptions, "labels">;
@@ -134,7 +140,7 @@ export interface SpritesProviderOptions {
   }): Promise<SpritesNetworkPolicy | null> | SpritesNetworkPolicy | null;
 }
 
-function isTransientProviderError(error: unknown): boolean {
+export function isTransientProviderError(error: unknown): boolean {
   if (typeof error === "object" && error !== null) {
     const status = "statusCode" in error
       ? error.statusCode
@@ -166,7 +172,7 @@ async function waitForRetry(
   });
 }
 
-async function retryLifecycle<T>(
+export async function retryLifecycle<T>(
   operation: () => Promise<T>,
   signal: AbortSignal,
   options: SpritesProviderOptions["lifecycleRetry"],
@@ -208,15 +214,18 @@ interface SpritesModulePort {
   ) => SpritesClientPort;
 }
 
-async function loadClient(options: SpritesProviderOptions): Promise<SpritesClientPort> {
+export async function loadClient(options: SpritesProviderOptions): Promise<SpritesClientPort> {
   if (options.client !== undefined) return options.client;
   const token = options.token ?? process.env.SPRITES_TOKEN;
   if (token === undefined || token === "") {
     throw new Error("Sprites managed runtime requires token or SPRITES_TOKEN");
   }
+  // Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+  // resolve it and pull the optional SDK into their output.
+  const spritesSdkPackage = ["@fly", "sprites"].join("/");
   let module: SpritesModulePort;
   try {
-    module = await import(/* @vite-ignore */ "@fly/sprites" as string) as unknown as SpritesModulePort;
+    module = await import(/* @vite-ignore */ spritesSdkPackage) as unknown as SpritesModulePort;
   } catch (error) {
     throw new Error(`Sprites managed runtime requires '@fly/sprites': ${String(error)}`);
   }
@@ -312,7 +321,7 @@ function validateSprite(
   }
 }
 
-function isNotFound(error: unknown): boolean {
+export function isNotFound(error: unknown): boolean {
   if (typeof error === "object" && error !== null) {
     if ("statusCode" in error && error.statusCode === 404) return true;
     if ("status" in error && error.status === 404) return true;
@@ -328,9 +337,18 @@ function isConflict(error: unknown): boolean {
   return error instanceof Error && /already exists|conflict/i.test(error.message);
 }
 
-async function ensureReady(sprite: SpriteSdkPort, signal: AbortSignal): Promise<void> {
+export async function ensureReady(sprite: SpriteSdkPort, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
-  const result = await sprite.execFileHTTP("/bin/mkdir", ["-p", "/workspace"], {
+  const probe = await sprite.execFileHTTP("/bin/sh", ["-c", "pwd"], {
+    signal,
+    timeout: 60_000,
+  });
+  if (probe.exitCode !== 0) {
+    throw new Error(`Sprite readiness probe failed: ${String(probe.stderr)}`);
+  }
+  const workspaceRoot = workspaceRootFromProbe(String(probe.stdout));
+  const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+  const result = await sprite.execFileHTTP("/bin/sh", ["-c", ensureWritableDirsCommand(dirs)], {
     cwd: "/",
     signal,
     timeout: 60_000,
@@ -339,12 +357,13 @@ async function ensureReady(sprite: SpriteSdkPort, signal: AbortSignal): Promise<
     throw new Error(`Sprite readiness probe failed: ${String(result.stderr)}`);
   }
   signal.throwIfAborted();
+  return workspaceRoot;
 }
 
-export class SpritesRuntime
-  implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
+export class SpritesRuntime implements FullHarnessSandboxPort {
   readonly #client: SpritesClientPort;
   readonly #sprite: SpriteSdkPort;
+  readonly #workspaceRoot: string;
   readonly #commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
   #environment: Record<string, string> = {};
   #destroyed = false;
@@ -352,9 +371,19 @@ export class SpritesRuntime
   constructor(input: {
     client: SpritesClientPort;
     sprite: SpriteSdkPort;
+    workspaceRoot?: string;
   }) {
     this.#client = input.client;
     this.#sprite = input.sprite;
+    this.#workspaceRoot = input.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : `${this.#workspaceRoot}/${path}`;
   }
 
   runtimeHandle() {
@@ -435,9 +464,26 @@ export class SpritesRuntime
     );
   }
 
+  async execRaw(
+    command: string,
+    opts: { stdin?: string; timeoutMs?: number } = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const result = await this.#sprite.execFileHTTP("/bin/sh", ["-lc", command], {
+      cwd: this.#workspaceRoot,
+      env: this.#environmentForCommand(command),
+      ...(opts.stdin === undefined ? {} : { input: opts.stdin }),
+      timeout: opts.timeoutMs ?? 120_000,
+    });
+    return {
+      exitCode: result.exitCode,
+      stdout: String(result.stdout),
+      stderr: String(result.stderr),
+    };
+  }
+
   async exec(command: string, timeoutMs = 120_000): Promise<string> {
     const result = await this.#sprite.execFileHTTP("/bin/sh", ["-lc", command], {
-      cwd: "/workspace",
+      cwd: this.#workspaceRoot,
       env: this.#environmentForCommand(command),
       timeout: timeoutMs,
     });
@@ -456,21 +502,23 @@ export class SpritesRuntime
   }
 
   async readFile(path: string): Promise<string> {
-    return this.#sprite.filesystem("/").readFile(path, "utf8");
+    return this.#sprite.filesystem("/").readFile(this.#resolvePath(path), "utf8");
   }
 
   async readFileBytes(path: string): Promise<Uint8Array> {
-    return new Uint8Array(await this.#sprite.filesystem("/").readFile(path));
+    return new Uint8Array(await this.#sprite.filesystem("/").readFile(this.#resolvePath(path)));
   }
 
   async writeFile(path: string, content: string): Promise<string> {
-    await this.#sprite.filesystem("/").writeFile(path, content);
-    return path;
+    const target = this.#resolvePath(path);
+    await this.#sprite.filesystem("/").writeFile(target, content);
+    return target;
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    await this.#sprite.filesystem("/").writeFile(path, Buffer.from(bytes));
-    return path;
+    const target = this.#resolvePath(path);
+    await this.#sprite.filesystem("/").writeFile(target, Buffer.from(bytes));
+    return target;
   }
 
   sessionOutputMountCapabilities(): { durability: "best_effort" } {
@@ -518,7 +566,7 @@ export class SpritesRuntime
         ...(spec.args === undefined ? [] : [...spec.args]),
       ],
       {
-        cwd: spec.cwd ?? "/workspace",
+        cwd: spec.cwd ?? this.#workspaceRoot,
         ...(Object.keys(processEnvironment).length === 0
           ? {}
           : { env: processEnvironment }),
@@ -542,6 +590,10 @@ export class SpritesRuntime
         command.kill(signal);
       },
     };
+  }
+
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: providerName, defaultCwd: this.#workspaceRoot });
   }
 
   async destroy(): Promise<void> {
@@ -637,10 +689,11 @@ function createProviderWithClient(
       if (policy !== undefined && policy !== null) {
         await sprite.updateNetworkPolicy(policy);
       }
-      await ensureReady(sprite, acquisition.signal);
+      const workspaceRoot = await ensureReady(sprite, acquisition.signal);
       return new SpritesRuntime({
         client,
         sprite,
+        workspaceRoot,
       });
     },
 
@@ -671,10 +724,11 @@ function createProviderWithClient(
       if (policy !== undefined && policy !== null) {
         await sprite.updateNetworkPolicy(policy);
       }
-      await ensureReady(sprite, acquisition.signal);
+      const workspaceRoot = await ensureReady(sprite, acquisition.signal);
       return new SpritesRuntime({
         client,
         sprite,
+        workspaceRoot,
       });
     },
 
@@ -748,12 +802,6 @@ export async function createSpritesSandbox(
     signal: controller.signal,
   });
 }
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (context: SandboxFactoryContext, environment: SandboxFactoryEnv) => {
-  // Sprites boot a fixed preinstalled runtime; there is no per-session image.
-  rejectSandboxImageSelection("sprites", context.image);
-  return createSpritesSandbox(context, environment);
-}, { capabilities: { allocationIsolation: true } });
 
 export function createSpritesManagedRuntime(options: SpritesManagedRuntimeOptions) {
   const resolveClient = createClientResolver(options);

@@ -5,14 +5,7 @@ import { configureNodeNativeStorage, type NodeNativeBucket } from "./work-finali
 // §0.7): composition only. The lifecycle is the shared core
 // (PortsSessionSandbox, @open-managed-agents/session-runtime); this module
 // injects its Ports and the Node infrastructure:
-//   - lifecycle: the deployment's Sandbox SDK v2 adapter when it has one
-//     (SANDBOX_PROVIDER=e2b: the native E2B adapter); else, when the
-//     provider exports a v1 SandboxProviderPort, fromV1SandboxProvider, which
-//     finds the sandbox again by its handle through the provider and starts
-//     a new one from its snapshot (design §0.0b A.8); else the bare v1
-//     factory through fromV1SandboxFactory, which only finds sandboxes this
-//     process holds. New sandboxes always come from the managed builder
-//     (images, prepared bases, allocation);
+//   - lifecycle: the deployment's Sandbox SDK v2 adapter (`adapter`);
 //   - environment cache: only with a v2 adapter that can snapshot;
 //   - storage: Node's Memory Store and Session output implementations as
 //     the storage Port; written back at turn end under the execution fence,
@@ -26,29 +19,22 @@ import { configureNodeNativeStorage, type NodeNativeBucket } from "./work-finali
 //     allocations, which are per allocation); the idle pause on a process
 //     timer.
 // The facade is what the runner and the tools see (a SandboxPort). Calls the
-// core does not own (bytes reads, git checkout, command secrets, the v1
-// runtime Port the runner probes and heartbeats) go to the live runtime
-// once it is open, and exist only when that runtime has them.
+// core does not own (bytes reads, git checkout, command secrets, the runtime
+// Port the runner probes and heartbeats) go to the live runtime once it is
+// open, and exist only when that runtime has them.
 
 import {
   DEFAULT_WORKSPACE_ROOT,
-  SANDBOX_LEASE_MARGIN_MS,
-  assertLeaseCoversIdle,
   resolveSandboxImage,
   EMPTY_SANDBOX_IMAGE_CATALOG,
   supportsDuplexProcess,
   supportsSandboxRuntime,
-  supportsSessionOutputMount,
   type SandboxManagedProcessSpec,
   type SandboxManagedProcessHandle,
-  type SandboxManagedProcessPort,
   type SandboxDuplexProcess,
   type SandboxDuplexProcessSpec,
-  type SandboxFactoryContext,
-  type SandboxFactoryEnv,
   type SandboxImageCatalog,
   type SandboxLifecyclePort,
-  type SandboxProviderPort,
   type SandboxPort,
   type SandboxRuntimePort,
   type SandboxStoragePort,
@@ -56,12 +42,14 @@ import {
 } from "@open-managed-agents/sandbox";
 import type { RuntimeResourceFence, RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import {
+  adapterNetworkEnforcement,
   createSandboxPorts,
-  fromV1SandboxFactory,
-  fromV1SandboxProvider,
+  extractMcpServerHosts,
+  LimitedNetworkingUnsupportedError,
   repositoryChannels,
   sessionEgressPolicy,
   type SandboxAdapterPort,
+  type SandboxNetworkEnforcement,
 } from "@open-managed-agents/sandbox-port-kit";
 import {
   PortsSessionSandbox,
@@ -100,6 +88,8 @@ export interface NodeSandboxWorkAuthority {
   attempt: SessionExecutionAttemptRef;
   isCurrent(): Promise<boolean>;
   token(sandbox: object | string): Promise<string>;
+  /** Companion returning both token and per-attempt public egress CA cert PEM (#590). */
+  credential?(sandbox: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
   /** Existing issued holder hash, resolved after bootstrap; never issues a token. */
   holderHash?(): string | undefined;
 }
@@ -116,15 +106,11 @@ export interface NodeSessionSandboxContext {
   environment: Environment;
 }
 
-/** A provider module's v1 SandboxProviderPort; `name` is its runtimeHandle().provider. */
-export interface NodeSessionSandboxProvider {
-  name: string;
-  provider: SandboxProviderPort<SandboxPort & SandboxRuntimePort>;
-}
-
 /** A deployment's Sandbox SDK v2 adapter for Session sandboxes (design §0.2). */
 export interface NodeSessionSandboxAdapter {
   nativeWorkBucket?: NodeNativeBucket;
+  /** Opt-in native Memory Store mount support (default: file_sync). */
+  nativeMemoryStoreMount?: boolean;
   /** GET-only provider attachment for finalization; no resume or renewal. */
   /** Exact read-only attach; "gone" only for the provider's definitive absence. */
   connectWorkReadonly?(runtimeId: string): Promise<(SandboxPort & SandboxRuntimePort) | "gone">;
@@ -137,13 +123,9 @@ export interface NodeSessionSandboxAdapter {
 
 export interface NodeSessionSandboxOptions {
   tracer?: Tracer;
-  /** Omitted: the v1 provider bridge when `provider` is given, else the v1 factory (`createV1`) through the v1 bridge. */
+  /** Sandbox SDK v2 adapter; optional at construction only for serverless mode,
+   * where sandboxes run on an Environment Worker (fails closed if opened). */
   adapter?: NodeSessionSandboxAdapter;
-  /** The v1 provider and the factory context / env it is called with. */
-  provider?: NodeSessionSandboxProvider & {
-    context(context: NodeSessionSandboxContext): SandboxFactoryContext;
-    env: SandboxFactoryEnv;
-  };
   /** The handle records survive the process (design §0.0b A.8): SQL kv_entries. */
   sql?: SqlClient;
   /** Other handle records (tests); with neither, process memory. */
@@ -153,10 +135,6 @@ export interface NodeSessionSandboxOptions {
   /** Lifecycle progress (snapshots, restores, idle pause). */
   info?(message: string, context: NodeSessionSandboxContext): void;
   images?: SandboxImageCatalog;
-  /** The v1 sandbox for a Session (the managed builder). */
-  createV1(input: NodeSessionSandboxContext & { allocationId?: string; signal: AbortSignal }): Promise<SandboxPort>;
-  /** Lease the v1 bridge renews on keepAlive (config.workspace.sandboxLeaseTtlMs). */
-  v1LeaseTtlMs?: number;
   storage: {
     /** Every open (design §0.1 step 3): outputs and Memory Stores in. */
     attach(input: NodeSessionSandboxContext & {
@@ -181,6 +159,8 @@ export interface NodeSessionSandboxOptions {
   substitutions(context: NodeSessionSandboxContext): Promise<Substitution[]>;
   /** Shared token authority, independent of Vault/relay configuration. */
   token(attempt: SessionExecutionAttemptRef, harness: string | null | undefined, sandbox?: object | string): Promise<string>;
+  /** Companion returning both token and per-attempt public egress CA cert PEM (#590). */
+  credential?(attempt: SessionExecutionAttemptRef, harness: string | null | undefined, sandbox?: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
   /** Sandbox token issuer (#561) for an attempt — `harness` is the Session
    * agent's harness name, which fixes the scope — and the control plane's
    * public HTTPS origin; null = not configured. */
@@ -191,15 +171,18 @@ export interface NodeSessionSandboxOptions {
   /** Warm the sandbox at Session creation (design §0.0 rule 10); off under
    * checkpoint_restore, whose sandboxes are per allocation. */
   warmAtCreate?: boolean;
-  /** The factory's mounts are fixed by its first exec
-   * (SandboxFactoryCapabilities.mountsFixedAtCreate): mount the Session
-   * outputs right after createV1, before the warm-up marker or the egress
-   * step's exec, so the storage Port's attach finds them already mounted. */
-  mountOutputsAtCreate?: boolean;
   /** Present only with a v2 adapter that can snapshot an environment. */
   environmentCache?: NodeEnvironmentCache;
   /** Writes a session.warning to the Session's event stream now. */
   sessionWarning?(context: NodeSessionSandboxContext, source: string, message: string): Promise<void>;
+  /** How to handle `limited` environment networking on providers without
+   * non-bypassable sandbox-layer network enforcement. Default: `"fail_closed"`
+   * (throws `LimitedNetworkingUnsupportedError`). `"warn_advisory"` emits a
+   * durable `session.warning` + log warning and runs the advisory local relay. */
+  unsupportedLimitedNetworking?: "fail_closed" | "warn_advisory";
+  /** Install the policy-only local HTTP(S) relay for `limited` networking even
+   * when there are no Vault substitutions (default: true). */
+  relayForLimitedNetworking?: boolean;
 }
 
 /** Node's only egress path for Vault sandbox credentials: the in-sandbox
@@ -220,8 +203,6 @@ export class NodeSessionSandboxes {
   private readonly current = new Map<string, NodeSessionSandbox>();
   /** Warm-ups at Session creation (in flight or done), until the first build adopts them. */
   private readonly warmed = new Map<string, Promise<SessionSandboxState | undefined>>();
-  /** v1 runtimes this process holds, shared by every facade's bridge. */
-  private readonly held = new Map<string, SandboxPort>();
   /** Only unresolved discovery RPCs; shared across claim facades, removed on settle. */
   private readonly managementDiscoveries = new Map<string, ManagementDiscovery>();
 
@@ -236,16 +217,21 @@ export class NodeSessionSandboxes {
     });
   }
 
-  constructor(private readonly options: NodeSessionSandboxOptions) {
-    // Design §0.0b A.10: the provider's own reclaim must outlast the idle pause.
-    if (options.adapter === undefined && options.provider !== undefined && options.v1LeaseTtlMs !== undefined) {
-      assertLeaseCoversIdle("OMA_SANDBOX_LEASE_TTL_SEC", options.v1LeaseTtlMs, options.idlePauseMs);
-    }
-  }
+  constructor(private readonly options: NodeSessionSandboxOptions) {}
 
   /** Session create admission (SandboxCredentialAdmission.substitutes). */
   credentialEgress(): boolean {
     return nodeCredentialEgress(this.options.relay());
+  }
+
+  /** Honest sandbox-layer networking enforcement capability of the composed provider (#295). */
+  networkEnforcement(): SandboxNetworkEnforcement {
+    return adapterNetworkEnforcement(this.options.adapter?.adapter);
+  }
+
+  /** Human-readable provider identifier for capability diagnostics and admission errors. */
+  providerName(): string {
+    return this.options.adapter?.adapter.name ?? "unconfigured";
   }
 
   build(input: NodeSessionSandboxContext & {
@@ -258,7 +244,7 @@ export class NodeSessionSandboxes {
     const context = { workspaceId: input.workspaceId, session: input.session, environment: input.environment };
     const warmed = input.allocationId === undefined ? this.warmed.get(key) : undefined;
     this.warmed.delete(key);
-    const sandbox: NodeSessionSandbox = new NodeSessionSandbox(context, input.allocationId, this.options, this.held, () => {
+    const sandbox: NodeSessionSandbox = new NodeSessionSandbox(context, input.allocationId, this.options, () => {
       if (this.current.get(key) === sandbox) this.current.delete(key);
     }, warmed?.catch(() => undefined), undefined, this.managementDiscoveries);
     sandbox.bind({
@@ -323,7 +309,6 @@ export class NodeSessionSandboxes {
     }
     const handle = await runtime.restoreManagedProcess(locator);
     if (handle.id !== locator.id || handle.pid !== locator.pid) throw new Error("Restored Work process differs from locator");
-    const fingerprint = (l: typeof locator) => JSON.stringify([l.sandboxId,l.id,l.epoch,l.pid,l.holderHash,l.identity]);
     const isCurrent = async () => {
       if (!await authority.isCurrent() || authority.holderHash?.() !== holderHash) return false;
       const saved = await records!.load(input.workspaceId,input.session.id);
@@ -333,12 +318,11 @@ export class NodeSessionSandboxes {
       if (!saved || saved.phase !== "running"
         || saved.handle.provider !== state.handle.provider
         || saved.handle.runtimeId !== state.handle.runtimeId) return false;
-      const latest = await inspect();
-      return fingerprint(latest) === fingerprint(locator)
-        && (republish ? latest.status === "running"
-          : input.terminal ? source.generation === authority.attempt.generation || latest.status === "exited" : latest.status === "running") && await authority.isCurrent();
+      const status = await handle.getStatus();
+      return (republish ? status === "running"
+        : input.terminal ? source.generation === authority.attempt.generation || status === "exited" : status === "running") && await authority.isCurrent();
     };
-    if (!await isCurrent()) throw new Error("Work reconnect authority changed");
+    if (!await authority.isCurrent() || authority.holderHash?.() !== holderHash) throw new Error("Work reconnect authority changed");
     const generation = (await runtime.readFile("/tmp/.oma-warm")).trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(generation)) throw new Error("Recorded Work physical generation unavailable");
     return {...input,sandbox:runtime,runtimeGeneration:generation,handle:state.handle,
@@ -346,10 +330,8 @@ export class NodeSessionSandboxes {
   }
 
   async synchronizeReconnectedWork(input: NodeWorkStorageInput): Promise<void> {
-    if (!await input.workAuthority.isCurrent()) throw new Error("Work reconnect authority lost");
     if (!this.options.storage.synchronizeWork) throw new Error("Work storage synchronization unsupported");
     await this.options.storage.synchronizeWork(input);
-    if (!await input.workAuthority.isCurrent()) throw new Error("Work reconnect authority lost");
   }
 
   /** Publish the provider-owned full filesystem snapshot for a Work attempt.
@@ -399,21 +381,31 @@ export class NodeSessionSandboxes {
     const key = keyOf(context.workspaceId, context.session.id);
     if (this.current.has(key) || this.warmed.has(key)) return;
     let state: SessionSandboxState | undefined;
-    const sandbox = new NodeSessionSandbox(context, undefined, this.options, this.held, () => undefined, undefined, (next) => { state = next; });
+    const sandbox = new NodeSessionSandbox(context, undefined, this.options, () => undefined, undefined, (next) => { state = next; });
     // A build that starts meanwhile awaits this and adopts the sandbox.
     const warming = sandbox.warm().then(() => state);
     this.warmed.set(key, warming);
-    await warming;
+    try {
+      await warming;
+    } catch (error) {
+      if (this.warmed.get(key) === warming) this.warmed.delete(key);
+      throw error;
+    }
   }
 
   /** The Session ended (archived or deleted): its sandbox, a warmed one
    * included, is released and its snapshots discarded (design §0.1 step 10). */
   async releaseSession(context: NodeSessionSandboxContext): Promise<void> {
     const key = keyOf(context.workspaceId, context.session.id);
+    const active = this.current.get(key);
     const warming = this.warmed.get(key);
     this.warmed.delete(key);
     const state = await warming?.catch(() => undefined);
-    await new NodeSessionSandbox(context, undefined, this.options, this.held, () => undefined, state === undefined ? undefined : Promise.resolve(state)).release();
+    if (active !== undefined) {
+      await active.release();
+      return;
+    }
+    await new NodeSessionSandbox(context, undefined, this.options, () => undefined, state === undefined ? undefined : Promise.resolve(state)).release();
   }
 
   /** `runtime` plus the warm-up at Session creation and the release of the
@@ -470,9 +462,8 @@ export class NodeSessionSandboxes {
 
 export class NodeSessionSandbox implements SandboxPort {
   private readonly core: PortsSessionSandbox<SandboxPort>;
-  /** The lifecycle selected by composition, including v1 providers. Work
-   * finalization must use the same provider-native checkpoint contract that
-   * opened this Session. */
+  /** The lifecycle selected by composition. Work finalization must use the
+   * same provider-native checkpoint contract that opened this Session. */
   private composedLifecycle?: SandboxLifecyclePort<SandboxPort>;
   workCheckpointLifecycle(): SandboxLifecyclePort<SandboxPort> | undefined { return this.composedLifecycle; }
   private context: NodeSessionSandboxContext;
@@ -513,7 +504,6 @@ export class NodeSessionSandbox implements SandboxPort {
     context: NodeSessionSandboxContext,
     allocationId: string | undefined,
     private readonly options: NodeSessionSandboxOptions,
-    held: Map<string, SandboxPort>,
     private readonly onDestroyed: () => void,
     initialState?: Promise<SessionSandboxState | undefined>,
     onSaved?: (state: SessionSandboxState) => void,
@@ -521,43 +511,24 @@ export class NodeSessionSandbox implements SandboxPort {
   ) {
     this.context = context;
     let adopting = initialState;
-    const scope = () => ({ ...scopeOf(this.context), ...(this.workAuthority === undefined ? {} : { workId: this.workAuthority.attempt.executionId }) });
+    const scope = () => ({
+      ...scopeOf(this.context),
+      ...(this.workAuthority !== undefined
+        ? { workId: this.workAuthority.attempt.executionId }
+        : allocationId !== undefined
+          ? { workId: `allocation:${allocationId}` }
+          : {}),
+    });
     // checkpoint_restore allocations are per allocation: their record stays in memory.
     const records = allocationId !== undefined ? undefined
       : options.records ?? (options.sql === undefined ? undefined : new SqlSessionSandboxRecords(options.sql));
-    const create = async ({ signal }: { signal: AbortSignal }) => {
-      const sandbox = await options.createV1({ ...this.context, ...(allocationId === undefined ? {} : { allocationId }), signal });
-      if (options.mountOutputsAtCreate === true && supportsSessionOutputMount(sandbox)) {
-        await sandbox.mountSessionOutputs({ tenantId: this.context.workspaceId, sessionId: this.context.session.id });
-      }
-      return sandbox;
-    };
-    const provider = allocationId === undefined ? options.provider : undefined;
     this.core = new PortsSessionSandbox<SandboxPort>({
       tracer: options.tracer,
       compose: async () => {
-        const adapter = options.adapter?.adapter ?? (provider !== undefined
-          ? fromV1SandboxProvider<SandboxPort & SandboxRuntimePort>({
-              name: provider.name,
-              provider: provider.provider,
-              env: provider.env,
-              context: () => provider.context(this.context),
-              create: async (input) => {
-                const sandbox = await create(input);
-                if (!supportsSandboxRuntime(sandbox)) throw new Error(`${provider.name}: the sandbox has no runtime lifecycle to find it again`);
-                return sandbox;
-              },
-              leaseTtlMs: options.v1LeaseTtlMs ?? options.idlePauseMs + SANDBOX_LEASE_MARGIN_MS,
-              // Orphans are found through the persisted records, not by label.
-              list: async () => [],
-              readiness: { timeoutMs: 120_000, pollMs: 500 },
-            }) as unknown as SandboxAdapterPort<SandboxPort>
-          : fromV1SandboxFactory<SandboxPort>({
-              name: "node",
-              create,
-              ...(options.v1LeaseTtlMs === undefined ? {} : { leaseTtlMs: options.v1LeaseTtlMs }),
-              held,
-            }));
+        const adapter = options.adapter?.adapter;
+        if (adapter === undefined) {
+          throw new Error("Node Session sandbox requires a Sandbox SDK v2 adapter (components.sessionSandboxAdapter)");
+        }
         const lifecycle = adapter.lifecycle;
         const trackedAdapter = {...adapter,lifecycle:{...lifecycle,
           checkpoint: (input: Parameters<typeof lifecycle.checkpoint>[0]) => lifecycle.checkpoint(input),
@@ -591,10 +562,37 @@ export class NodeSessionSandbox implements SandboxPort {
                   ? this.workAuthority.token(sandbox ?? this)
                   : options.token(attempt, this.context.session.agent.openma?.harness, sandbox);
               },
+              ...(this.workAuthority?.credential !== undefined || options.credential !== undefined
+                ? {
+                    issueEgressCredential: async ({ attempt, sandbox }) => {
+                      if (attempt === null) return { token: UNFENCED_SANDBOX_TOKEN, egressCaCert: null };
+                      const issued = this.workAuthority !== undefined
+                        ? (this.workAuthority.credential !== undefined
+                            ? await this.workAuthority.credential(sandbox ?? this)
+                            : { token: await this.workAuthority.token(sandbox ?? this), egressCaCertPem: null })
+                        : await options.credential!(attempt, this.context.session.agent.openma?.harness, sandbox);
+                      return { token: issued.token, egressCaCert: issued.egressCaCertPem };
+                    },
+                  }
+                : {}),
               authenticate: async () => null,
               handle: async () => new Response(`Credential egress is served by the control plane at ${EGRESS_RELAY_PATH}`, { status: 404 }),
             },
             channels: () => repositoryChannels(this.context.session.resources),
+            relayForLimitedNetworking: options.relayForLimitedNetworking ?? true,
+            warn: (message) => options.warn(message, this.context),
+            onUnsupportedLimitedNetworking: async ({ message }) => {
+              const provider = options.adapter?.adapter.name ?? "unconfigured";
+              const detailed = `Sandbox provider "${provider}": ${message}`;
+              if (options.unsupportedLimitedNetworking === "warn_advisory") {
+                await options.warn(`sandbox_networking_advisory ${detailed}`, this.context);
+                await options.sessionWarning?.(this.context, "sandbox_networking", detailed).catch((error: unknown) => {
+                  options.warn(`session_warning_failed error=${error instanceof Error ? error.message : String(error)}`, this.context);
+                });
+                return;
+              }
+              throw new LimitedNetworkingUnsupportedError(detailed);
+            },
           },
         });
         return { ports };
@@ -629,7 +627,12 @@ export class NodeSessionSandbox implements SandboxPort {
         if (substitutions.length > 0 && !nodeCredentialEgress(options.relay())) throw new Error(NO_CREDENTIAL_EGRESS);
         return {
           from: { image: this.image() },
-          egress: sessionEgressPolicy(s, toLegacyHarnessEnvironmentConfig(this.context.environment).networking, substitutions),
+          egress: sessionEgressPolicy(
+            s,
+            toLegacyHarnessEnvironmentConfig(this.context.environment).networking,
+            substitutions,
+            { mcpHosts: extractMcpServerHosts(this.context.session.agent) },
+          ),
           stores,
           outputs: { bindingId: `outputs:${s.sessionId}`, mountPath: "/mnt/session/outputs" },
           idleMs: options.idlePauseMs,
@@ -892,6 +895,7 @@ export class NodeSessionSandbox implements SandboxPort {
     this.cancelIdle();
     await this.core.failExecution();
     this.executionFence = undefined;
+    this.workAuthority = undefined;
     this.live = null;
     this.onDestroyed();
   }
@@ -900,6 +904,8 @@ export class NodeSessionSandbox implements SandboxPort {
   async release(): Promise<void> {
     this.cancelIdle();
     await this.core.destroy();
+    this.executionFence = undefined;
+    this.workAuthority = undefined;
     this.live = null;
     this.onDestroyed();
   }
@@ -909,10 +915,13 @@ export class NodeSessionSandbox implements SandboxPort {
     const { environment, session } = this.context;
     if (environment.config === undefined) return null;
     const openma = session.agent?.openma;
-    const acp = openma?.harness === "acp-sandbox" ? openma.acp?.agent.registry : undefined;
+    const acpAgent = openma?.harness === "acp-sandbox" ? openma.acp?.agent : undefined;
+    const acp = acpAgent?.registry;
+    const acpPiVersion = acpAgent?.pi_version;
     return {
       environment: { id: environment.id, config: environment.config, ...(environment.openma === undefined ? {} : { openma: environment.openma }) },
       ...(acp === undefined ? {} : { acpRegistry: acp }),
+      ...(acpPiVersion === undefined ? {} : { acpPiVersion }),
     };
   }
 
@@ -923,7 +932,9 @@ export class NodeSessionSandbox implements SandboxPort {
 
   private image(): string {
     const adapter = this.options.adapter;
-    if (adapter === undefined) return "v1";
+    if (adapter === undefined) {
+      throw new Error("Node Session sandbox requires a Sandbox SDK v2 adapter (components.sessionSandboxAdapter)");
+    }
     const environment = this.context.environment;
     return adapter.image(resolveSandboxImage(this.options.images ?? EMPTY_SANDBOX_IMAGE_CATALOG, environment.openma?.sandboxImage, environment.id));
   }
@@ -996,6 +1007,7 @@ export class NodeSessionSandbox implements SandboxPort {
         return runtime.spawnDuplexProcess(spec);
       },
       setEnvVars: async (env) => { await runtime.setEnvVars?.(env); },
+      ...(runtime.resolveWorkspaceRoot === undefined ? {} : { resolveWorkspaceRoot: () => runtime.resolveWorkspaceRoot!() }),
     };
   }
 

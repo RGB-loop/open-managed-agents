@@ -9,18 +9,11 @@ export type {
   RouteServicesArg,
   EventStreamHub,
   BackgroundRunner,
-  SessionRegistryLike,
 } from "./types";
 export { resolveServices } from "./types";
 
 export { buildWorkStartupFailureRoutes } from "./work-startup-failure";
 export { buildWorkInputRoutes } from "./work-inputs";
-
-export { buildAgentRoutes } from "./agents";
-export type { AgentRoutesDeps } from "./agents";
-
-export { buildVaultRoutes } from "./vaults";
-export type { VaultRoutesDeps } from "./vaults";
 
 export { buildModelCardRoutes } from "./model-cards";
 export { modelCardProbeUrl } from "./model-cards";
@@ -37,18 +30,24 @@ export type {
 
 export { buildHarnessCatalogRoutes } from "./harnesses";
 
-export { buildSessionRoutes } from "./sessions";
+export {
+  buildSessionRoutes,
+  sessionCreateDecisionToHttpRejection,
+} from "./sessions";
 export type {
   SessionRoutesDeps,
   SessionLifecycleHooks,
+  SessionCreateAdmissionDecisionLike,
   OutputsAdapter,
 } from "./sessions";
-
-export { buildMemoryRoutes } from "./memory";
-export type { MemoryRoutesDeps } from "./memory";
-
-export { buildDreamRoutes } from "./dreams";
-export type { DreamRoutesDeps } from "./dreams";
+export {
+  loadManagedSessionTrajectory,
+  formatManagedSessionTrajectory,
+} from "./sessions/trajectory";
+export type {
+  LoadedManagedSessionTrajectory,
+  LoadManagedSessionTrajectoryInput,
+} from "./sessions/trajectory";
 
 export { buildTenantRoutes, buildMeRoutes } from "./tenants";
 export type { TenantRoutesDeps, MeRoutesDeps } from "./tenants";
@@ -87,3 +86,4 @@ export { buildWorkFinalizationRoutes } from "./work-finalization";
 
 export * from "./work-bootstrap";
 export { buildCoreCustomToolsRoutes } from './core-custom-tools';
+export * from "./tool-requests";

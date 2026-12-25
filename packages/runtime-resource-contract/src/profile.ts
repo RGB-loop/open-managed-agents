@@ -43,12 +43,30 @@ export interface ManagedRuntimeProfile {
   credentialEgress?: {
     requirement: "required" | "best_effort" | "disabled";
   };
+  /** OpenMA Runtime Host extension for plain (non-secret) environment
+   * variables injected as real string values into the runtime without altering
+   * Anthropic's public CMA `Environment` schema. Reserved names and Vault
+   * `secret_name` collisions fail closed before compute allocation. */
+  plainEnv?: Readonly<Record<string, string>>;
   driver: HarnessDriverDeclaration;
 }
+
+export type ManagedRuntimeNetworkingPolicy =
+  | { readonly type: "unrestricted" }
+  | {
+      readonly type: "limited";
+      readonly allowedHosts?: readonly string[];
+      readonly allowPackageManagers?: boolean;
+      readonly allowMcpServers?: boolean;
+      readonly mcpHosts?: readonly string[];
+      readonly channelHosts?: readonly string[];
+    };
 
 export interface ManagedRuntimePlan {
   workspaceStrategy: WorkspaceStrategy;
   outputStrategy: OutputStrategy | null;
   runtimeCheckpoint: RuntimeCheckpointKind | null;
   driver: HarnessDriverDeclaration;
+  /** Optional Environment networking policy enforced by the sandbox adapter (#295). */
+  networking?: ManagedRuntimeNetworkingPolicy;
 }

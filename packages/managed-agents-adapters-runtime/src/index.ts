@@ -47,6 +47,7 @@ export * from "./environment-work-webhook-wakeup";
 export { OpaqueEnvironmentWorkSessionCredentialIssuer } from "./environment-work-session-credential-issuer";
 export * from "./environment-work-session-token";
 export * from "./environment-work-runtime-ingress";
+export * from "./tool-worker-token";
 export {
   InProcessDreamExecutionScheduler,
   inProcessDreamExecutionSchedulerModule,
@@ -110,6 +111,11 @@ export const OFFICIAL_RUNTIME_EVENT_TYPES = new Set([
   "span.outcome_evaluation_start",
   "span.outcome_evaluation_ongoing",
   "span.outcome_evaluation_end",
+  // Tool-internal model calls are OMA extension events, but they still need
+  // to cross the runtime codec so Node persistence can retain them. The
+  // public stream applies the separate SPEC_EVENT_TYPES filter unless the
+  // caller opts into `include=chunks`.
+  "aux.model_call",
 ]);
 
 function camelCaseKey(key: string): string {
@@ -240,19 +246,15 @@ export function decodeRuntimeEvent(
     raw.type === "agent.message_stream_end" ||
     raw.type === "agent.thinking_stream_end"
   ) return [];
-  if (
-    raw.type === "system.user_message_cancelled" ||
-    raw.type === "system.user_message_steered"
-  ) {
+  if (raw.type === "system.user_message_steered") {
     if (typeof raw.event_id !== "string" || raw.event_id.length === 0) return [];
-    const kind = raw.type === "system.user_message_cancelled" ? "cancelled" : "steered";
-    const at = kind === "cancelled" ? raw.cancelled_at : raw.steered_at;
+    const at = raw.steered_at;
     const occurredAt = typeof at === "number" && Number.isFinite(at)
       ? new Date(at).toISOString()
       : typeof at === "string" ? at : new Date().toISOString();
     return [{
       type: "oma.queue_lifecycle",
-      kind,
+      kind: "steered",
       eventId: raw.event_id,
       ...(typeof raw.session_thread_id === "string" && {
         sessionThreadId: raw.session_thread_id,
@@ -626,7 +628,7 @@ export interface RuntimeAgentSnapshot {
   appendable_prompts?: string[];
   harness?: string;
   acp?: {
-    agent: { id?: string; command?: string; registry?: string; args?: string[]; env?: Record<string, string | undefined>; cwd?: string };
+    agent: { id?: string; command?: string; registry?: string; pi_version?: string; args?: string[]; env?: Record<string, string | undefined>; cwd?: string };
     restart?: { mode: "never" | "on-crash" | "always"; max_restarts?: number; window_ms?: number };
     idle_timeout_ms?: number;
     per_turn_timeout_ms?: number;
@@ -806,7 +808,13 @@ export function encodeRuntimeAgentSnapshot(
     ...(agent.metadata !== undefined && { metadata: { ...agent.metadata } }),
     system: agent.system ?? "",
     tools: agent.tools.map(runtimeAgentTool),
-    mcp_servers: agent.mcpServers.map((server) => ({ ...server })),
+    // Static HTTP MCP headers stay in the control-plane Session snapshot and
+    // are injected solely by the shared MCP proxy; never expose them to runtimes.
+    mcp_servers: agent.mcpServers.map((server) =>
+      server.type === "url"
+        ? { name: server.name, type: server.type, url: server.url }
+        : { ...server },
+    ),
     skills: agent.skills.map((skill) => ({
       type: skill.type,
       skill_id: skill.skillId,
@@ -896,6 +904,20 @@ export function encodeRuntimeSessionStart(
       }),
       config: runtimeEnvironmentConfig(environment),
       metadata: environment.metadata,
+      ...(environment.openma !== undefined &&
+        (environment.openma.sandboxImage !== undefined ||
+          (environment.openma.env !== undefined &&
+            Object.keys(environment.openma.env).length > 0)) && {
+          _oma: {
+            ...(environment.openma.sandboxImage !== undefined && {
+              sandbox_image: environment.openma.sandboxImage,
+            }),
+            ...(environment.openma.env !== undefined &&
+              Object.keys(environment.openma.env).length > 0 && {
+                env: { ...environment.openma.env },
+              }),
+          },
+        }),
       created_at: environment.createdAt,
       updated_at: environment.updatedAt,
       ...(environment.archivedAt !== null && {

@@ -23,12 +23,13 @@
 // the Sandbox class's digest-pinned image. A build sandbox is its own Sandbox
 // Durable Object named by the build id, without the Session's outputs.
 
-import type { EnvironmentPackages, MemoryStoreBinding, SandboxLifecyclePort } from "@open-managed-agents/sandbox";
-import { createSandboxPorts } from "@open-managed-agents/sandbox-port-kit";
+import type { EgressPolicy, EnvironmentPackages, MemoryStoreBinding, SandboxLifecyclePort } from "@open-managed-agents/sandbox";
+import { createSandboxPorts, repositoryChannels, sessionEgressPolicy, type SessionNetworking } from "@open-managed-agents/sandbox-port-kit";
 import type { SandboxEgressPort } from "@open-managed-agents/sandbox";
 import type { Env } from "@open-managed-agents/shared";
 import { sandboxTokenSha256, type SessionExecutionAttemptRef } from "@open-managed-agents/sandbox-gateway";
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
+import { outboundNetworkingFromEgressPolicy, type OutboundNetworkingPolicy } from "./cf-outbound-networking";
 import { CloudflareSandbox, type CloudflareSandboxImage } from "./sandbox";
 import { LegacySandboxTokenUnavailable } from "./sandbox-token-rpc-error";
 import { createCloudflareSandboxAdapter, type CloudflareSandboxRuntime } from "./cloudflare-sandbox-ports";
@@ -54,6 +55,10 @@ export interface CloudflareSessionSandboxDeps {
   session(): { tenantId: string; environmentId: string; sessionId: string; agentId: string | null };
   /** The Session's current execution attempt (SessionDO's fence); undefined between turns. */
   fence(): SandboxExecutionFence | undefined;
+  /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
+  toolWorkerFence?(): SandboxExecutionFence | undefined;
+  /** Checks whether a fence captured by an overlapping tool worker still belongs to the active continuous drain. */
+  isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
   /** The sandbox token for one egress binding of `attempt` (#561). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
   warn(message: string): void;
@@ -61,6 +66,14 @@ export interface CloudflareSessionSandboxDeps {
   idleTimer: Omit<SessionSandboxIdleTimer, "pauseMs">;
   /** The Session's Environment config now (environment cache); omitted = cache off. */
   environmentConfig?(): Promise<{ config?: { packages?: EnvironmentPackages } } | null>;
+  /** The Session's Environment networking policy (enforced in OmaOutbound, #295). */
+  networking?(): Promise<SessionNetworking | undefined>;
+  /** Normalized hostnames of MCP servers configured on the Session's agent. */
+  mcpHosts?(): readonly string[];
+  /** Attached repository hostnames (platform channels under `limited` networking). */
+  repositoryChannels?(): Promise<readonly string[]> | readonly string[];
+  /** Pinned ACP agent selection for `acp-sandbox` sessions (environment cache key). */
+  acpAgent?(): { registry?: string; pi_version?: string } | undefined;
   /** The Durable Object's waitUntil, for the background environment snapshot build. */
   waitUntil?(promise: Promise<unknown>): void;
 }
@@ -74,6 +87,38 @@ class BuildSandbox extends CloudflareSandbox {
 export interface SandboxExecutionFence { executionId: string; attemptId: string; ownerId: string; generation: number }
 export const sandboxExecutionFenceKey = (fence: SandboxExecutionFence | undefined): string =>
   fence === undefined ? "" : `${fence.executionId}/${fence.attemptId}/${fence.ownerId}/${fence.generation}`;
+
+/**
+ * Verifies whether a fence captured at sandbox-open / lifecycle entry is still
+ * authorized by the Session host.
+ *
+ * - `undefined` (creation warm-up, idle pause) requires both lane and tool
+ *   worker fences to remain absent.
+ * - A captured fence stays current if it still matches the active lane fence,
+ *   the active tool-worker holder fence, or an earlier holder fence from the
+ *   same continuous non-empty tool-worker drain (preventing spurious fence loss
+ *   when concurrent parked tools rotate `holderFence` mid-open).
+ */
+export function isSandboxExecutionFenceCurrent(
+  captured: SandboxExecutionFence | undefined,
+  current: {
+    fence?: SandboxExecutionFence | undefined;
+    toolWorkerFence?: SandboxExecutionFence | undefined;
+    isToolWorkerFenceCurrent?: (fence: SandboxExecutionFence) => boolean;
+  },
+): boolean {
+  if (captured === undefined) {
+    return current.toolWorkerFence === undefined && current.fence === undefined;
+  }
+  const capturedKey = sandboxExecutionFenceKey(captured);
+  if (current.fence !== undefined && sandboxExecutionFenceKey(current.fence) === capturedKey) {
+    return true;
+  }
+  if (current.toolWorkerFence !== undefined && sandboxExecutionFenceKey(current.toolWorkerFence) === capturedKey) {
+    return true;
+  }
+  return current.isToolWorkerFenceCurrent?.(captured) ?? false;
+}
 
 /** idlePauseMs; OmaSandbox's idle backstop (OMA_SANDBOX_IDLE_TIMEOUT_MS) is longer. */
 const START_ATTEMPTS = 3;
@@ -94,12 +139,19 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
   });
   const sessionLifecycle = withSessionContext(adapter.lifecycle, sandbox, deps.session);
   const environmentCache = cloudflareEnvironmentCache(deps, adapter.lifecycle, sessionLifecycle);
+  const activeExecution = () => deps.toolWorkerFence?.() ?? deps.fence?.();
+  let plannedChannelHosts: readonly string[] = [];
+  const channelHosts = async (): Promise<readonly string[]> => {
+    const extra = await deps.repositoryChannels?.() ?? [];
+    return [...new Set([...plannedChannelHosts, ...extra])].sort();
+  };
+  const egressDeps = { ...deps, fence: activeExecution, channelHosts };
   return new PortsSessionSandbox<CloudflareSandboxRuntime>({
     async compose() {
       const { ports } = createSandboxPorts({
         ...adapter,
         lifecycle: sessionLifecycle,
-        native: { ...adapter.native, egress: () => ({ port: executionEgress(deps), tokenBinding: "native" }) },
+        native: { ...adapter.native, egress: () => ({ port: executionEgress(egressDeps), tokenBinding: "native" }) },
       }, { storage: {} as never, egress: { gateway: {
         endpoint: { url: deps.env.PUBLIC_BASE_URL ?? "https://unconfigured.invalid" },
         issueToken: ({ attempt, sandbox }) => {
@@ -112,6 +164,7 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
       return { ports };
     },
     executor: () => sandbox,
+    resolveWorkspaceRoot: () => sandbox.resolveWorkspaceRoot(),
     state: (() => {
       const stored = durableObjectSandboxState(deps.storage, STATE_KEY);
       // Probe only when no durable record exists. A live legacy container is
@@ -123,10 +176,16 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
     scope,
     async plan({ scope: s, generation }) {
       const session = deps.session();
+      const loaded = session.sessionId
+        ? await managedResources(deps.env, session, generation)
+        : { stores: [], channelHosts: [] };
+      plannedChannelHosts = loaded.channelHosts;
+      const networking = await deps.networking?.();
+      const mcpHosts = deps.mcpHosts?.() ?? [];
       return {
         from: { image: (await sandbox.sandboxImage().catch(() => null)) ?? UNKNOWN_SANDBOX_IMAGE },
-        egress: null,
-        stores: session.sessionId ? await managedStores(deps.env, session, generation) : [],
+        egress: sessionEgressPolicy(s, networking, [], { mcpHosts }),
+        stores: loaded.stores,
         outputs: { bindingId: `outputs:${s.sessionId}`, mountPath: "/mnt/session/outputs" },
         idleMs,
         labels: { workspaceId: s.workspaceId, sessionId: s.sessionId },
@@ -139,8 +198,12 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
     // the execution attempt changes. The attempt is the Port fence (design
     // §0.0 rule 10); the one SessionDO holds now is the current one.
     egressRenewMs: null,
-    execution: () => deps.fence?.(),
-    isCurrent: async (execution) => sandboxExecutionFenceKey(deps.fence?.()) === sandboxExecutionFenceKey(execution),
+    execution: activeExecution,
+    isCurrent: async (execution) => isSandboxExecutionFenceCurrent(execution, {
+      fence: deps.fence?.(),
+      toolWorkerFence: deps.toolWorkerFence?.(),
+      isToolWorkerFenceCurrent: deps.isToolWorkerFenceCurrent,
+    }),
     idle: { pauseMs: idleMs, ...deps.idleTimer },
     ...(environmentCache === undefined ? {} : { environmentCache }),
   });
@@ -158,8 +221,18 @@ function cloudflareEnvironmentCache(
   if (environmentConfig === undefined || waitUntil === undefined || !deps.env.MAIN_DB) return undefined;
   const environmentSetup = async (): Promise<CloudflareEnvironmentSetup | null> => {
     const environmentId = deps.session().environmentId;
-    const packages = environmentId ? (await environmentConfig())?.config?.packages : undefined;
-    return environmentId && packages ? { environmentId, packages } : null;
+    if (!environmentId) return null;
+    const packages = (await environmentConfig())?.config?.packages;
+    const acpAgent = deps.acpAgent?.();
+    const acpRegistry = acpAgent?.registry;
+    const acpPiVersion = acpAgent?.pi_version;
+    if (!packages && !acpRegistry) return null;
+    return {
+      environmentId,
+      packages: packages ?? {},
+      ...(acpRegistry === undefined ? {} : { acpRegistry }),
+      ...(acpPiVersion === undefined ? {} : { acpPiVersion }),
+    };
   };
   const dbFor = new Map<string, Promise<D1Database>>();
   const tenantDb = (workspaceId: string) => {
@@ -235,8 +308,14 @@ async function startWithRetry<T>(start: () => Promise<T>): Promise<T> {
 /** A Session with no sandbox token (none issues: e.g. no managed Session
  * record) is bound without one and warned about: it gets no Vault, and a
  * request carrying a Vault placeholder is refused (oma-sandbox). */
-export function executionEgress(deps: Pick<CloudflareSessionSandboxDeps, "session" | "fence" | "relayToken" | "warn">): SandboxEgressPort<CloudflareSandboxRuntime> {
+export function executionEgress(
+  deps: Pick<CloudflareSessionSandboxDeps, "session" | "fence" | "relayToken" | "warn"> & {
+    env?: Pick<CloudflareSessionSandboxDeps["env"], "PUBLIC_BASE_URL">;
+    channelHosts?(): Promise<readonly string[]> | readonly string[];
+  },
+): SandboxEgressPort<CloudflareSandboxRuntime> {
   const { fence } = deps;
+  let lastNetworking: OutboundNetworkingPolicy | undefined;
   const tokenFor = async (attempt: SessionExecutionAttemptRef, sandbox: string) => {
     try {
       const tokenSha256 = await sandboxTokenSha256(await deps.relayToken(attempt, sandbox));
@@ -251,28 +330,45 @@ export function executionEgress(deps: Pick<CloudflareSessionSandboxDeps, "sessio
       return null;
     }
   };
-  const bind = async (runtime: CloudflareSandboxRuntime, current: SandboxExecutionFence | undefined) => {
+  const bind = async (
+    runtime: CloudflareSandboxRuntime,
+    current: SandboxExecutionFence | undefined,
+    policy?: EgressPolicy | null,
+  ) => {
     const s = deps.session();
     if (!s.sessionId || !s.tenantId) return;
+    const nextNetworking = policy !== undefined
+      ? outboundNetworkingFromEgressPolicy(policy, await deps.channelHosts?.() ?? [])
+      : lastNetworking;
     const incarnation = current === undefined ? null : (await runtime.describeSandbox()).incarnation;
     if (current !== undefined && !incarnation) throw new Error("Sandbox token requires a physical container incarnation");
     const tokenSha256 = current === undefined ? null : await tokenFor({ workspaceId: s.tenantId, sessionId: s.sessionId, ...current }, incarnation!);
-    await runtime.setOutboundContext({ tenantId: s.tenantId, sessionId: s.sessionId, ...(tokenSha256 === null ? {} : { tokenSha256 }) });
+    await runtime.setOutboundContext({
+      tenantId: s.tenantId,
+      sessionId: s.sessionId,
+      ...(tokenSha256 === null ? {} : { tokenSha256 }),
+      ...(deps.env?.PUBLIC_BASE_URL ? { controlPlaneBaseUrl: deps.env.PUBLIC_BASE_URL } : {}),
+      // Preserve limited networking even on revoke (between turns) so
+      // background processes cannot bypass environment policy while idle.
+      ...(nextNetworking === undefined ? {} : { networking: nextNetworking }),
+    });
+    lastNetworking = nextNetworking;
   };
   return {
-    attach: ({ runtime }) => bind(runtime, fence?.()),
-    update: ({ runtime }) => bind(runtime, fence?.()),
+    attach: ({ runtime, policy }) => bind(runtime, fence?.(), policy),
+    update: ({ runtime, policy }) => bind(runtime, fence?.(), policy),
     revoke: ({ runtime }) => bind(runtime, undefined),
   };
 }
 
 /** Memory Stores must be in the plan: Sandbox SDK 1.0 mounts only at
- * container start. Their private copy is scoped to the generation. */
-async function managedStores(
+ * container start. Also extracts attached repository hosts so `limited`
+ * networking allows cloning attached `github_repository` resources. */
+async function managedResources(
   env: Env,
   session: { tenantId: string; sessionId: string },
   generation: string,
-): Promise<MemoryStoreBinding[]> {
+): Promise<{ stores: MemoryStoreBinding[]; channelHosts: string[] }> {
   const source = env.MAIN_MCP;
   if (source === undefined) throw new Error("Managed Session input source service binding is unavailable");
   const loaded = await loadManagedSessionResources(source, { tenantId: session.tenantId, sessionId: session.sessionId, runtimeGeneration: generation });
@@ -283,5 +379,5 @@ async function managedStores(
     // An unnamed store fails later with the resource mounter's own error.
     if (target !== null) stores.push(target);
   }
-  return stores;
+  return { stores, channelHosts: repositoryChannels(loaded.resources) };
 }

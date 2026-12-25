@@ -16,6 +16,7 @@ import { EmptyState } from "../components/EmptyState";
 import { Button } from "@/components/ui/button";
 import { AgentIcon, ClockIcon, DurationIcon, EnvIcon, VaultIcon } from "../components/icons";
 import { FilesPanel, ResourcePanel } from "./session-detail/Panels";
+import { isSessionActiveStatus, nextSessionStatusFromEvent } from "./session-detail/status";
 import {
   SessionTrace,
   TrajectoryOutcomeChip,
@@ -25,6 +26,9 @@ import {
 } from "./session-detail/Trajectory";
 import type { Event } from "../lib/events";
 import {
+  createManagedDeltaState,
+  isEphemeralDeltaFrameType,
+  PRIMARY_THREAD_ID,
   reduceManagedDeltaFrame,
   type ManagedDeltaState,
 } from "../lib/managed-stream";
@@ -33,13 +37,10 @@ import {
   projectCanonicalChat,
   type WireSessionEvent,
 } from "@openma/common/session-events/managed";
-import {
-  decodeOmaQueueCancelResponse,
-  type OmaQueueCancelResponse,
-} from "@openma/common/gui";
 import { ManagedSessionConversation } from "../components/session/ManagedSessionConversation";
-import { isQueuedSessionEvent } from "../lib/session-event-queue";
+import { isQueuedSessionEvent, withProcessedInputHints } from "../lib/session-event-queue";
 import { upsertSessionEvent } from "../lib/session-event-upsert";
+import { needsInterruptCheck, restoreInterrupt } from "../lib/session-interrupt";
 import { mergeSendResponseIntoOutbox } from "../lib/session-send-outbox";
 import {
   encodeGuiInterrupt,
@@ -68,7 +69,7 @@ import { SessionComposer } from "../components/session/SessionComposer";
 import { QueueDock, ToolConfirmationAsk, type QueuedPrompt } from "@openma/common/chat-ui";
 import { settleOnlySendFailureNotice } from "../lib/send-rejection";
 import { awaitedToolNames } from "../components/session/CanonicalSessionTurn";
-import { CONSOLE_API_BETAS, getActiveTenantId, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { useI18n } from "../i18n";
 import { SessionTokenUsage } from "./session-detail/SessionTokenUsage";
 
@@ -98,22 +99,17 @@ export function SessionDetail() {
   const { apiRaw } = useApi();
   const { t } = useI18n();
   const [events, setEvents] = useState<Event[]>([]);
-  /** In-flight assistant streams keyed by message_id. Each entry holds
-   *  the deltas accumulated so far. Wiped on the matching agent.message
-   *  (same message_id), which becomes the canonical render. */
-  const [streams, setStreams] = useState<Map<string, string>>(new Map());
-  /** In-flight reasoning streams keyed by thinking_id. Same lifecycle
-   *  as messages — drained on matching agent.thinking. */
-  const [thinkingStreams, setThinkingStreams] = useState<Map<string, string>>(new Map());
-  const managedDeltaState = useRef<ManagedDeltaState>({
-    kinds: new Map(),
-    text: new Map(),
-  });
-  /** In-flight tool-input streams keyed by tool_use_id. Wiped when the
-   *  canonical agent.tool_use / mcp_tool_use / custom_tool_use lands
-   *  with the same id (toolCallId on the AI SDK side). The accumulated
-   *  string is partial JSON — render as a code block, not Markdown. */
-  const [toolInputStreams, setToolInputStreams] = useState<Map<string, { name?: string; partial: string }>>(new Map());
+  /** In-flight assistant streams keyed by message_id/event_id (scoped by thread).
+   *  Wiped on the matching canonical agent.message or terminal span.model_request_end. */
+  const [streams, setStreams] = useState<Map<string, { text: string; threadId: string }>>(new Map());
+  /** In-flight reasoning streams keyed by thinking_id/event_id (scoped by thread). */
+  const [thinkingStreams, setThinkingStreams] = useState<Map<string, { text: string; threadId: string }>>(new Map());
+  const managedDeltaState = useRef<ManagedDeltaState>(createManagedDeltaState());
+  /** In-flight tool-input streams keyed by tool_use_id (scoped by thread). Wiped
+   *  when canonical tool_use lands or on aborted/errored model request end. */
+  const [toolInputStreams, setToolInputStreams] = useState<
+    Map<string, { name?: string; partial: string; threadId: string }>
+  >(new Map());
   const [view, setView] = useState<View>("chat");
   const [sending, setSending] = useState(false);
   // Optimistic outbox slot — what the user typed between hitting Send and
@@ -129,10 +125,8 @@ export function SessionDetail() {
   /** True when the optimistic send was made mid-turn, so its echo belongs in
    *  the queue dock (Backchat) rather than in the transcript. */
   const [localPendingQueued, setLocalPendingQueued] = useState(false);
-  /** Queue rows with a local action awaiting the server's lifecycle event. */
-  const [queueBusy, setQueueBusy] = useState<Map<string, "removing" | "editing">>(new Map());
-  /** Edit lost the race (server already started the item): the edited text
-   *  goes back to the composer so it can be sent as a new message. */
+  /** Settle-only send rejection (requires_action / budget_reached): put the
+   *  rejected text back in the composer so the user can resend after settle. */
   const [composerRestore, setComposerRestore] = useState<{ text: string; nonce: number } | null>(null);
   const [composerNotice, setComposerNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -222,106 +216,84 @@ export function SessionDetail() {
         : (ingestManagedWireEvent(e, { sessionId: id ?? "unknown" }) ?? (e as Event))
     );
 
-    // Managed Agents v2 streaming uses an event_start/event_delta pair for
-    // both assistant text and thinking. Keep the correlation state outside
-    // React so back-to-back frames cannot race a render; mirror only the
-    // accumulated strings into component state.
+    // Unified streaming preview state machine (CMA event_start/event_delta with
+    // delta.index, legacy message/thinking chunks, canonical reconciliation, and
+    // span.model_request_end / lifecycle cleanup). Keep correlation state outside
+    // React so back-to-back frames cannot race a render.
     const reducedDelta = reduceManagedDeltaFrame(managedDeltaState.current, e);
     managedDeltaState.current = reducedDelta.state;
     if (reducedDelta.action?.type === "open" || reducedDelta.action?.type === "append") {
       const target = reducedDelta.action.stream === "agent.message"
         ? setStreams
         : setThinkingStreams;
-      const id = reducedDelta.action.id;
+      const streamId = reducedDelta.action.id;
+      const threadId = reducedDelta.action.threadId;
+      const content = reducedDelta.state.text.get(streamId) ?? "";
       target((previous) => {
         const next = new Map(previous);
-        next.set(id, reducedDelta.state.text.get(id) ?? "");
+        next.set(streamId, { text: content, threadId });
         return next;
       });
-      return;
-    }
-    if (reducedDelta.action?.type === "close") {
+    } else if (reducedDelta.action?.type === "close") {
       const target = reducedDelta.action.stream === "agent.message"
         ? setStreams
         : setThinkingStreams;
-      const id = reducedDelta.action.id;
+      const streamId = reducedDelta.action.id;
       target((previous) => {
-        if (!previous.has(id)) return previous;
+        if (!previous.has(streamId)) return previous;
         const next = new Map(previous);
-        next.delete(id);
+        next.delete(streamId);
         return next;
       });
+    } else if (reducedDelta.action?.type === "close_many") {
+      const msgIds = reducedDelta.action.closed
+        .filter((entry) => entry.stream === "agent.message")
+        .map((entry) => entry.id);
+      const thinkingIds = reducedDelta.action.closed
+        .filter((entry) => entry.stream === "agent.thinking")
+        .map((entry) => entry.id);
+      if (msgIds.length > 0) {
+        setStreams((previous) => {
+          let changed = false;
+          const next = new Map(previous);
+          for (const streamId of msgIds) {
+            if (next.delete(streamId)) changed = true;
+          }
+          return changed ? next : previous;
+        });
+      }
+      if (thinkingIds.length > 0) {
+        setThinkingStreams((previous) => {
+          let changed = false;
+          const next = new Map(previous);
+          for (const streamId of thinkingIds) {
+            if (next.delete(streamId)) changed = true;
+          }
+          return changed ? next : previous;
+        });
+      }
     }
 
-    // Streaming chunk lifecycle. None of these go into the events list
-    // (would pollute history once the canonical agent.message lands);
-    // they drive the `streams` map that the renderer overlays after
-    // committed events. The matching agent.message arrives with the
-    // same message_id and replaces the in-flight render.
-    if (ev.type === "agent.message_stream_start" && ev.message_id) {
-      const mid = ev.message_id;
-      setStreams((prev) => {
-        if (prev.has(mid)) return prev;
-        const next = new Map(prev);
-        next.set(mid, "");
-        return next;
-      });
+    // Ephemeral preview frames (including late/duplicate/ignored frames) must
+    // never enter canonical event history.
+    if (isEphemeralDeltaFrameType(wireType)) {
       return;
     }
-    if (ev.type === "agent.message_chunk" && ev.message_id && typeof ev.delta === "string") {
-      const mid = ev.message_id;
-      const delta = ev.delta;
-      setStreams((prev) => {
-        const next = new Map(prev);
-        next.set(mid, (next.get(mid) ?? "") + delta);
-        return next;
-      });
-      return;
-    }
-    if (ev.type === "agent.message_stream_end") {
-      // Hold the in-flight render until the canonical agent.message
-      // arrives — keeps UI stable through the brief gap between the
-      // SSE stream_end and the events-log commit. If the run was
-      // aborted/interrupted, the canonical event will land via the
-      // recovery path and clean up the same way.
-      return;
-    }
-
-    // Thinking stream lifecycle. Same pattern as message stream:
-    // start opens an entry, chunk appends, end is held, canonical
-    // agent.thinking with same thinking_id closes it.
-    if (ev.type === "agent.thinking_stream_start" && typeof ev.thinking_id === "string") {
-      const tid = ev.thinking_id;
-      setThinkingStreams((prev) => {
-        if (prev.has(tid)) return prev;
-        const next = new Map(prev);
-        next.set(tid, "");
-        return next;
-      });
-      return;
-    }
-    if (ev.type === "agent.thinking_chunk" && typeof ev.thinking_id === "string" && typeof ev.delta === "string") {
-      const tid = ev.thinking_id;
-      const delta = ev.delta;
-      setThinkingStreams((prev) => {
-        const next = new Map(prev);
-        next.set(tid, (next.get(tid) ?? "") + delta);
-        return next;
-      });
-      return;
-    }
-    if (ev.type === "agent.thinking_stream_end") return;
 
     // Tool-input stream lifecycle. The accumulated string is partial
     // JSON; once tool_use lands with the same id, drop the in-flight
     // render and let the EventBubble's collapsed tool widget take over.
+    const eventThreadId =
+      typeof ev.session_thread_id === "string" && ev.session_thread_id.length > 0
+        ? ev.session_thread_id
+        : PRIMARY_THREAD_ID;
     if (ev.type === "agent.tool_use_input_stream_start" && ev.tool_use_id) {
       const tid = ev.tool_use_id;
       const name = (ev as { tool_name?: string }).tool_name;
       setToolInputStreams((prev) => {
         if (prev.has(tid)) return prev;
         const next = new Map(prev);
-        next.set(tid, { name, partial: "" });
+        next.set(tid, { name, partial: "", threadId: eventThreadId });
         return next;
       });
       return;
@@ -338,33 +310,48 @@ export function SessionDetail() {
       });
       return;
     }
-    if (ev.type === "agent.tool_use_input_stream_end") return;
-
-    // Canonical agent.message lands → drop the in-flight render so
-    // we don't double-show the same content.
-    if (ev.type === "agent.message" && ev.message_id) {
-      const mid = ev.message_id;
-      setStreams((prev) => {
-        if (!prev.has(mid)) return prev;
-        const next = new Map(prev);
-        next.delete(mid);
-        return next;
-      });
+    if (ev.type === "agent.tool_use_input_stream_end") {
+      const tid = ev.tool_use_id;
+      const aborted =
+        ev.status === "aborted"
+        || ev.status === "error"
+        || ev.status === "failed"
+        || ev.status === "interrupted";
+      if (aborted && tid) {
+        setToolInputStreams((prev) => {
+          if (!prev.has(tid)) return prev;
+          const next = new Map(prev);
+          next.delete(tid);
+          return next;
+        });
+      }
+      return;
     }
 
-    // Canonical agent.thinking → drop the in-flight reasoning entry.
-    // If the canonical event has thinking_id we use it; otherwise we
-    // bail-clear all live thinking streams (multi-stream-per-step is
-    // rare and safer to err on closing them all).
-    if (ev.type === "agent.thinking") {
-      const tid = typeof ev.thinking_id === "string" ? ev.thinking_id : undefined;
-      setThinkingStreams((prev) => {
+    // Clear in-flight tool input previews for the affected thread if a model
+    // request or thread terminates without delivering a canonical tool_use.
+    if (
+      (ev.type === "span.model_request_end" && (ev.is_error === true || ev.isError === true))
+      || ev.type === "session.status_idle"
+      || ev.type === "session.idle"
+      || ev.type === "session.status_terminated"
+      || ev.type === "session.terminated"
+      || ev.type === "session.thread_status_idle"
+      || ev.type === "session.thread_status_terminated"
+    ) {
+      const clearAll =
+        ev.type === "session.status_terminated" || ev.type === "session.terminated";
+      setToolInputStreams((prev) => {
         if (prev.size === 0) return prev;
-        if (tid && !prev.has(tid)) return prev;
+        let changed = false;
         const next = new Map(prev);
-        if (tid) next.delete(tid);
-        else next.clear();
-        return next;
+        for (const [tid, entry] of prev) {
+          if (clearAll || entry.threadId === eventThreadId) {
+            next.delete(tid);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
     }
 
@@ -387,10 +374,9 @@ export function SessionDetail() {
     // pending-queue notifications, but the Console does not depend on them
     // for the send/outbox path (official MA send response is authoritative).
     // Ignore them so they never become unknown user-visible rows in the
-    // canonical events list. Queue-lifecycle frames (cancelled / steered)
-    // arrive here already decoded by openma-common as OpenMA
-    // `turn.cancelled` / `turn.steered` events and are kept: the canonical
-    // projection uses them to drop or absorb queued rows.
+    // canonical events list. Queue-lifecycle steer frames arrive here already
+    // decoded by openma-common as OpenMA `turn.steered` events and are kept:
+    // the canonical projection uses them to absorb queued rows.
     if (
       ev.type === "system.user_message_pending"
       || ev.type === "system.user_message_promoted"
@@ -412,20 +398,13 @@ export function SessionDetail() {
     if (upserted.action === "update") return;
 
     // addEvent ingests through the OpenMA codec: CMA session.status_running /
-    // status_idle arrive as OpenMA session.running / session.idle.
-    if (ev.type === "session.running") setStatus("running");
-    if (ev.type === "session.idle") setStatus("idle");
-    // session.error → idle: defense-in-depth for the catch-all status_idle
-    // emit (processUserMessage finally) in case a future code path forgets
-    // to pair status_running with status_idle. Note: do NOT also map
-    // status_rescheduled — that's a transient retry-pending state, not a
-    // terminal one. Mapping it caused observed pill flicker
-    // running→idle→running→idle×3 during exponential-backoff retries
-    // (sess-y2bfxm1de4e1zqxm 2026-05-11). The next status_running event
-    // for the retry attempt naturally restores the pill.
-    if (ev.type === "session.error") {
-      setStatus("idle");
-    }
+    // status_idle / status_rescheduled / status_terminated arrive as
+    // session.running / session.idle / session.rescheduled / session.terminated.
+    // session.error respects CMA retry_status: retrying stays active
+    // ("rescheduling"), terminal becomes "terminated", exhausted and untyped
+    // legacy errors settle to "idle".
+    const nextStatus = nextSessionStatusFromEvent(ev);
+    if (nextStatus !== null) setStatus(nextStatus);
 
     // Official-path handoff for the optimistic bubble: when the send
     // response carried no data (or SSE redelivers the canonical event),
@@ -490,7 +469,7 @@ export function SessionDetail() {
     // explicit reset the user sees session A's content under session B's
     // URL until the SSE refill catches up. Hard refresh works because
     // it re-mounts the whole tree from a fresh state. Reported 2026-05-13.
-    managedDeltaState.current = { kinds: new Map(), text: new Map() };
+    managedDeltaState.current = createManagedDeltaState();
     eventsRef.current = [];
     setEvents([]);
     setStreams(new Map());
@@ -606,6 +585,22 @@ export function SessionDetail() {
         }
       }
     };
+    // Live SSE can omit a stop, including one sent from another client.
+    // Check one bounded history page without blocking the stream.
+    const checkInterrupt = async (close: Event) => {
+      try {
+        const { data } = await managedApi.sessions.events.list(id, { limit: 100, order: "desc" });
+        if (abort.signal.aborted) return;
+        const recent = data.map(row => ingestManagedWireEvent(row, { sessionId: id }))
+          .filter((e): e is Event => e !== null);
+        const next = restoreInterrupt(eventsRef.current, close, recent);
+        if (next === eventsRef.current) return;
+        eventsRef.current = next;
+        setEvents(next);
+      } catch {
+        // Keep pending until a later history load supplies evidence.
+      }
+    };
     const connectStream = async () => {
       const backoffMs = [1_000, 2_000, 4_000, 8_000];
       let failures = 0;
@@ -624,7 +619,11 @@ export function SessionDetail() {
           void loadHistory();
           for await (const event of liveEvents) {
             if (abort.signal.aborted) break;
+            const before = eventsRef.current;
             addEvent(event as unknown as Record<string, unknown>);
+            const close = eventsRef.current.at(-1);
+            if (before === eventsRef.current || !close || !needsInterruptCheck(eventsRef.current, close)) continue;
+            void checkInterrupt(close);
           }
         } catch (error) {
           if (abort.signal.aborted) break;
@@ -678,7 +677,7 @@ export function SessionDetail() {
     const optimisticText =
       text || (files?.length ? (files.length === 1 ? "🖼️ Image" : `🖼️ ${files.length} images`) : "");
     setLocalPending(optimisticText);
-    setLocalPendingQueued(status === "running");
+    setLocalPendingQueued(isSessionActiveStatus(status));
     setSending(true);
     try {
       // Upload attachments first so the user.message can reference them
@@ -770,10 +769,9 @@ export function SessionDetail() {
 
   // Stop button — posts user.interrupt to abort whatever turn(s) are
   // running on the active thread. Server-side this triggers the
-  // thread-scoped AbortController, marks pending events cancelled, and
-  // emits status_idle. Recovery path for the "stuck Running" failure
-  // mode where a DO eviction killed an in-flight stream and no clean
-  // status_idle was ever broadcast.
+  // thread-scoped AbortController and emits status_idle. Recovery path for
+  // the "stuck Running" failure mode where a DO eviction killed an in-flight
+  // stream and no clean status_idle was ever broadcast.
   const [interrupting, setInterrupting] = useState(false);
   const {
     turns: canonicalTurns,
@@ -781,7 +779,7 @@ export function SessionDetail() {
     activeTurnId,
     sessionState: projectedSessionState,
   } = useMemo(
-    () => projectCanonicalChat(events as WireSessionEvent[], {
+    () => projectCanonicalChat(withProcessedInputHints(events as WireSessionEvent[], activeThreadId), {
       threadId: activeThreadId,
       // Host status is authoritative for settle: idle/terminated → no turn
       // stays running (requires_action stays awaiting).
@@ -790,8 +788,9 @@ export function SessionDetail() {
     [activeThreadId, events, status],
   );
   const customResults = useMemo(() => pendingCustomResults(events as WireSessionEvent[], activeThreadId), [events, activeThreadId]);
+  const isSessionActive = isSessionActiveStatus(status);
   /** Confirmation parking and resource status remain separate from early custom replies. */
-  const needsAction = status !== "running" && projectedSessionState === "requires_action";
+  const needsAction = !isSessionActive && projectedSessionState === "requires_action";
   const activeTurn = activeTurnId ? canonicalTurns.find((turn) => turn.id === activeTurnId) : undefined;
   const blockedToolNames = needsAction && activeTurn ? awaitedToolNames(activeTurn) : [];
   const pendingConfirmations = useMemo(
@@ -864,98 +863,17 @@ export function SessionDetail() {
     });
   };
 
-  const markQueueBusy = (messageId: string, state: "removing" | "editing" | null) => {
-    setQueueBusy((prev) => {
-      const next = new Map(prev);
-      if (state) next.set(messageId, state);
-      else next.delete(messageId);
-      return next;
-    });
-  };
-  /**
-   * Compare-and-cancel via the DELETE pending cancel shim. Queued state
-   * itself comes from the events list/stream: the same user.message id with
-   * `processed_at` null (wire seq null) until the server promotes it in
-   * place. Body is OmaQueueCancelResponse (openma-common):
-   * `{ cancelled: true, id }` vs `{ cancelled: false, reason, id,
-   * processed_at? }`. Stream still emits turn.cancelled on success as backup.
-   */
-  const cancelQueued = async (
-    messageId: string,
-    busy: "removing" | "editing" = "removing",
-  ): Promise<OmaQueueCancelResponse | { cancelled: false; reason: "failed"; id: string }> => {
-    if (!id) return { cancelled: false, reason: "failed", id: messageId };
-    markQueueBusy(messageId, busy);
-    try {
-      const res = await fetch(
-        `/v1/oma/sessions/${encodeURIComponent(id)}/pending/${encodeURIComponent(messageId)}`,
-        {
-          method: "DELETE",
-          credentials: "include",
-          headers: {
-            "anthropic-beta": CONSOLE_API_BETAS,
-            ...(getActiveTenantId() ? { "x-active-tenant": getActiveTenantId()! } : {}),
-          },
-        },
-      );
-      const raw = await res.json().catch(() => null);
-      const decoded = decodeOmaQueueCancelResponse(raw);
-      if (decoded) {
-        if (!decoded.cancelled) markQueueBusy(messageId, null);
-        return decoded;
-      }
-      markQueueBusy(messageId, null);
-      if (res.status === 409) {
-        return { cancelled: false, reason: "already_processing", id: messageId };
-      }
-      return { cancelled: false, reason: "failed", id: messageId };
-    } catch {
-      markQueueBusy(messageId, null);
-      return { cancelled: false, reason: "failed", id: messageId };
-    }
-  };
-  /** Save an edit: compare-and-cancel the queued row, then re-enqueue the
-   * edited text (joins end of queue). If the server already started it, the
-   * edited text goes back to the composer instead. */
-  const updateQueued = async (messageId: string, text: string) => {
-    const result = await cancelQueued(messageId, "editing");
-    if (result.cancelled) {
-      await send(text);
-      return;
-    }
-    abandonQueueEdit(messageId, text, result.reason);
-  };
-  const abandonQueueEdit = (_messageId: string, draft: string, reason: string) => {
-    setComposerRestore({ text: draft, nonce: Date.now() });
-    setComposerNotice(
-      reason === "already_processing" || reason === "already_completed"
-        ? "Already sent, can't edit. Your text is in the composer: send it as a new message."
-        : "Couldn't edit the queued message. Your text is in the composer.",
-    );
-  };
   const queueDockItems: QueuedPrompt[] = [
     ...canonicalQueued.map((item) => ({
       id: item.id,
       text: item.text,
-      busy: queueBusy.has(item.id),
-      // Retained after retries_exhausted: advances with the next events and
-      // cannot be withdrawn — QueueDock hides edit/remove for it.
       ...(item.retained ? { retained: true } : {}),
     })),
     ...(localPending !== null && localPendingQueued && activeThreadId === "sthr_primary"
       ? [{ id: "optimistic", text: localPending, busy: true }]
       : []),
   ];
-  // A row that left the queue (started, steered, cancelled) drops its busy flag.
-  useEffect(() => {
-    setQueueBusy((prev) => {
-      if (prev.size === 0) return prev;
-      const live = new Set(canonicalQueued.map((item) => item.id));
-      const next = new Map([...prev].filter(([key]) => live.has(key)));
-      return next.size === prev.size ? prev : next;
-    });
-  }, [canonicalQueued]);
-  const composerPlaceholder = status === "running"
+  const composerPlaceholder = isSessionActive
     ? queueDockItems.length > 0 ? `${queueDockItems.length} queued…` : "Add to queue…"
     : "Send a message…";
 
@@ -976,21 +894,47 @@ export function SessionDetail() {
     }
   };
 
+  const visibleStreams = useMemo(() => {
+    const next = new Map<string, string>();
+    for (const [streamId, entry] of streams) {
+      if (entry.threadId === activeThreadId) next.set(streamId, entry.text);
+    }
+    return next;
+  }, [streams, activeThreadId]);
+
+  const visibleThinkingStreams = useMemo(() => {
+    const next = new Map<string, string>();
+    for (const [streamId, entry] of thinkingStreams) {
+      if (entry.threadId === activeThreadId) next.set(streamId, entry.text);
+    }
+    return next;
+  }, [thinkingStreams, activeThreadId]);
+
+  const visibleToolInputStreams = useMemo(() => {
+    const next = new Map<string, { name?: string; partial: string }>();
+    for (const [streamId, entry] of toolInputStreams) {
+      if (entry.threadId === activeThreadId) {
+        next.set(streamId, { name: entry.name, partial: entry.partial });
+      }
+    }
+    return next;
+  }, [toolInputStreams, activeThreadId]);
+
   const hasTransientActivity = (
     (localPending !== null && !localPendingQueued && activeThreadId === "sthr_primary")
-    || thinkingStreams.size > 0
-    || toolInputStreams.size > 0
-    || streams.size > 0
-    || status === "running"
+    || visibleThinkingStreams.size > 0
+    || visibleToolInputStreams.size > 0
+    || visibleStreams.size > 0
+    || isSessionActive
   );
   const transientActivity = (
     <>
       <SessionTransientActivity
         localPending={activeThreadId === "sthr_primary" && !localPendingQueued ? localPending : null}
-        running={status === "running"}
-        streams={streams}
-        thinkingStreams={thinkingStreams}
-        toolInputStreams={toolInputStreams}
+        running={isSessionActive}
+        streams={visibleStreams}
+        thinkingStreams={visibleThinkingStreams}
+        toolInputStreams={visibleToolInputStreams}
       />
     </>
   );
@@ -1056,7 +1000,7 @@ export function SessionDetail() {
                   setTitleDraft(sessionMeta.title ?? "");
                   setEditingTitle(true);
                 }}
-                className="inline-flex items-center px-2 py-0.5 min-h-11 sm:min-h-0 rounded text-xs text-fg-subtle hover:text-fg hover:bg-bg-surface shrink-0"
+                className="inline-flex items-center px-2 py-0.5 min-h-11 sm:min-h-0 rounded text-xs text-fg-muted hover:text-fg hover:bg-bg-surface shrink-0"
               >
                 {t.sessions.editTitle}
               </Button>
@@ -1067,7 +1011,7 @@ export function SessionDetail() {
         <div className="flex items-center gap-2 flex-wrap">
           <StatusPill
             label={needsAction ? "Needs action" : undefined}
-            status={needsAction ? "awaiting" : status as "idle" | "running" | "terminated" | "error" | string}
+            status={needsAction ? "awaiting" : status as "idle" | "running" | "rescheduling" | "terminated" | "error" | string}
           />
           {/* Trajectory outcome chip — only when the trajectory has actually
               finished. While the session is still running we let StatusPill
@@ -1117,11 +1061,11 @@ export function SessionDetail() {
                 status_idle. Recovery path for stuck-Running sessions where a
                 DO eviction killed the stream and no clean status_idle ever
                 landed. */}
-            {status === "running" && view !== "chat" && (
+            {isSessionActive && view !== "chat" && (
               <Button variant="ghost"
                 onClick={() => void interrupt()}
                 disabled={interrupting}
-                className="inline-flex items-center justify-center px-2.5 py-1 min-h-11 sm:min-h-0 rounded-md text-xs font-medium bg-bg-surface/60 text-fg-muted hover:bg-bg-surface hover:text-fg disabled:opacity-50 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)]"
+                className="inline-flex items-center justify-center px-2.5 py-1 min-h-11 sm:min-h-0 rounded-md text-xs font-medium bg-bg-surface text-fg-muted hover:bg-bg-bubble hover:text-fg disabled:opacity-65 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)]"
                 title="Interrupt the active turn on this thread"
               >
                 {interrupting ? "Stopping…" : "Stop"}
@@ -1131,8 +1075,8 @@ export function SessionDetail() {
               onClick={() => setShowFiles((v) => !v)}
               className={`inline-flex items-center justify-center px-2.5 py-1 min-h-11 sm:min-h-0 rounded-md text-xs font-medium transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] ${
                 showFiles
-                  ? "bg-bg-surface text-fg"
-                  : "bg-bg-surface/60 text-fg-muted hover:bg-bg-surface hover:text-fg"
+                  ? "bg-bg-bubble text-fg"
+                  : "bg-bg-surface text-fg-muted hover:bg-bg-bubble hover:text-fg"
               }`}
               title="Files the agent wrote to /mnt/session/outputs/"
             >
@@ -1262,8 +1206,8 @@ export function SessionDetail() {
           afterTurns={transientActivity}
           composer={<>
           {/* Shared queue + Backchat-style parked confirmation.
-              Console has no reorder API, so no reorder callback → no drag
-              handle / arrows. Mid-run accept is already CMA steer.
+              Mid-run accept is CMA steer, so Console does not expose per-item
+              edit/remove/reorder controls on pending prompts.
               Empty queue must stay hidden (no "0 queued · waiting on tool…").
               When always_ask parks, ToolConfirmationAsk occupies the composer
               slot the same way Backchat's ComposerBrokerAsk does. */}
@@ -1277,10 +1221,6 @@ export function SessionDetail() {
                     onInterrupt: interrupt,
                   }
                 : undefined}
-              callbacks={{
-                update: updateQueued,
-                remove: async (messageId) => { await cancelQueued(messageId); },
-              }}
               prompts={queueDockItems}
             />
           ) : needsAction && pendingConfirmations.length === 0 ? (
@@ -1290,10 +1230,6 @@ export function SessionDetail() {
                 toolNames: blockedToolNames,
                 toolCallIds: activeTurn?.awaitingToolCallIds,
                 onInterrupt: interrupt,
-              }}
-              callbacks={{
-                update: updateQueued,
-                remove: async (messageId) => { await cancelQueued(messageId); },
               }}
               prompts={queueDockItems}
             />
@@ -1332,7 +1268,7 @@ export function SessionDetail() {
                   .filter((file): file is File => file instanceof File);
                 await send(text, rawFiles);
               }}
-              running={status === "running"}
+              running={isSessionActive}
               sending={sending}
             />
           )}
@@ -1387,8 +1323,8 @@ function ViewTab({ label, active, onClick }: { label: string; active: boolean; o
       tabIndex={active ? 0 : -1}
       className={`inline-flex items-center justify-center px-3 py-2 min-h-11 sm:min-h-0 text-sm rounded-md my-1.5 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] ${
         active
-          ? "bg-bg-surface text-brand font-semibold"
-          : "text-fg-subtle hover:text-fg-muted hover:bg-bg-surface/60"
+          ? "bg-bg-bubble text-fg font-semibold"
+          : "text-fg-muted hover:text-fg hover:bg-bg-surface"
       }`}
     >
       {label}
@@ -1416,12 +1352,12 @@ function ThreadTab({
       role="tab"
       aria-selected={active}
       tabIndex={active ? 0 : -1}
-      className={`py-1 min-h-11 sm:min-h-0 text-xs whitespace-nowrap rounded-md my-1 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] flex items-center gap-1 ${
+      className={`py-1 pr-3 min-h-11 sm:min-h-0 text-xs whitespace-nowrap rounded-md my-1 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] flex items-center gap-1 ${
         active
-          ? "bg-bg-surface text-info font-semibold"
-          : "text-fg-subtle hover:text-fg-muted hover:bg-bg-surface/60"
+          ? "bg-bg-bubble text-info font-semibold"
+          : "text-fg-muted hover:text-fg hover:bg-bg-surface"
       }`}
-      style={{ paddingLeft: `${0.75 + depth * 0.75}rem`, paddingRight: "0.75rem" }}
+      style={{ paddingLeft: `${0.75 + depth * 0.75}rem` }}
     >
       {/* Tree branch glyph for depth>0 — visual cue that this thread
           was spawned by another (rather than being a sibling of Main).

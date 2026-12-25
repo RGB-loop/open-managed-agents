@@ -30,6 +30,26 @@ export {
   SessionStateMachine,
   type SessionMachineDeps,
   type HarnessRunFn,
+  type SessionHarness,
+  type SessionHarnessDisposeReason,
+  activeSessionTurnId,
+  assertSessionMachineInvariants,
+  checkSessionMachineInvariants,
+  checkSessionMachineTransitionInvariants,
+  hasInflightSessionTurn,
+  initialSessionMachineState,
+  isSessionMachineTerminal,
+  SESSION_MACHINE_EVENT_TYPES,
+  SESSION_MACHINE_PHASES,
+  SessionMachineTransitionError,
+  transitionSessionMachine,
+  type SessionMachineEffect,
+  type SessionMachineEvent,
+  type SessionMachineEventType,
+  type SessionMachinePhaseName,
+  type SessionMachineRejectionReason,
+  type SessionMachineState,
+  type SessionMachineStepResult,
 } from "./machine";
 
 export type {
@@ -45,7 +65,7 @@ export type {
   FileIdResolver,
 } from "./router";
 
-export { sessionTurnResourceGuidance, type SessionTurnResourceGuidance } from "./session-resource-guidance";
+export { acpSessionMcpReceiptsFact, sessionTurnResourceGuidance, type SessionTurnResourceGuidance } from "./session-resource-guidance";
 export {
   mountSessionResources,
   type SessionResourceMountPorts,
@@ -106,6 +126,7 @@ export {
 } from "./turn-lifetime";
 export { finishTurn, type TurnEndPort, type TurnStop } from "./turn-end";
 export {
+  classifyTerminalReason,
   classifyTurnFailure,
   isTurnCancellationError,
   planTurnFailure,
@@ -114,11 +135,26 @@ export {
   settleTurnFailure,
   TURN_RETRY,
   type PlanTurnFailureInput,
+  type SessionTerminalReason,
   type TurnAttemptsResult,
   type TurnFailureClass,
   type TurnFailureEventsPort,
   type TurnFailurePlan,
 } from "./turn-failure";
+export {
+  runSessionTurn,
+  SessionTurnProtocolError,
+  type SessionTurnDisposition,
+  type SessionTurnDriverPorts,
+  type SessionTurnDriverResult,
+  type SessionTurnEffectContext,
+  type SessionTurnPersistContext,
+  type SessionTurnSettleContext,
+  type TurnDispatchResult,
+  type TurnModelResult,
+  type TurnOutcomeEvaluationResult,
+  type TurnPreflightResult,
+} from "./session-turn-driver";
 export { settleDeadExecutionFailure, failedExecutionSettlementFence } from "./turn-failure";
 export { classifyTurnInput, type TurnInput } from "./turn-input";
 export { planRequiresActionAnswers, type RequiresActionAnswerPlan } from "./turn-answers";

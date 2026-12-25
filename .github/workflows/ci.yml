@@ -142,6 +142,9 @@ jobs:
       - name: Docs typecheck
         run: pnpm --filter open-managed-agents-docs typecheck
 
+      - name: Docs tests
+        run: node --test apps/docs/tests/*.node.mjs
+
       - name: Docs build
         run: pnpm build:docs
 
@@ -365,6 +368,76 @@ jobs:
       - name: Structural lint
         run: pnpm lint
 
+  fvdd:
+    needs: [changes, lint]
+    if: needs.changes.outputs.node == 'true' || needs.changes.outputs.parity_node == 'true' || needs.changes.outputs.cf == 'true' || needs.changes.outputs.parity_cf == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install ILVM v1.1.0 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ILVM_VERSION="v1.1.0"
+          ASSET="ilvm-x86_64-unknown-linux-gnu.tar.gz"
+          BASE_URL="https://github.com/hrhrng/ilvm/releases/download/${ILVM_VERSION}"
+          INSTALL_DIR="${RUNNER_TEMP}/ilvm-bin"
+          mkdir -p "$INSTALL_DIR"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "${INSTALL_DIR}/${ASSET}"
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${INSTALL_DIR}/SHA256SUMS.txt"
+          (
+            cd "$INSTALL_DIR"
+            EXPECTED="$(grep " ${ASSET}$" SHA256SUMS.txt | awk '{print $1}')"
+            if [ -z "$EXPECTED" ]; then
+              echo "Missing SHA-256 entry for ${ASSET}" >&2
+              exit 1
+            fi
+            echo "${EXPECTED}  ${ASSET}" | sha256sum -c -
+            tar -xzf "$ASSET"
+          )
+          chmod +x "${INSTALL_DIR}/ilvm"
+          echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+          echo "ILVM_BIN=${INSTALL_DIR}/ilvm" >> "$GITHUB_ENV"
+          "${INSTALL_DIR}/ilvm" --version
+
+      - name: ILVM compiled ledger and purity gate
+        run: node scripts/check-ilvm.mjs --require
+
+      - name: FVDD Stage 5 PR gates
+        run: pnpm run test:fvdd
+
+      - name: Fetch PR base SHA for ILVM seam diff
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+
+      - name: ILVM advisory PR seam diff
+        if: github.event_name == 'pull_request'
+        uses: hrhrng/ilvm@v1.1.0
+        with:
+          ilvm-bin: ${{ runner.temp }}/ilvm-bin/ilvm
+          path: "."
+          base: ${{ github.event.pull_request.base.sha }}
+          format: "seam"
+          fail-on-regression: "false"
+          summary: "true"
+
   node-preflight:
     needs: [changes, lint]
     if: needs.changes.outputs.node == 'true' || needs.changes.outputs.parity_node == 'true'
@@ -447,6 +520,8 @@ jobs:
               pnpm run test:resource-convergence:node
               ;;
             core)
+              pnpm --filter @open-managed-agents/session-fsm test
+              pnpm --filter @open-managed-agents/sandbox-gateway test
               pnpm --filter @open-managed-agents/auth test
               pnpm --filter @open-managed-agents/matter test
               pnpm --filter @open-managed-agents/execution-control test
@@ -485,9 +560,12 @@ jobs:
               pnpm --filter @open-managed-agents/http-routes test:node
               pnpm --filter @open-managed-agents/managed-credential-resolver test:node
               pnpm --filter @openma/cli test
+              pnpm --filter @openma/core test
               pnpm --filter @openma/sdk test
+              pnpm --filter @openma/server test
               pnpm --filter @open-managed-agents/main-node test
               pnpm --filter @open-managed-agents/main-fly test
+              pnpm --filter @open-managed-agents/platform-vercel test
               pnpm --filter @open-managed-agents/main-vercel test
               pnpm --filter @open-managed-agents/cap test
               ;;
@@ -709,7 +787,7 @@ jobs:
   # Required check name stays `verify` (branch protection). Skipped surfaces
   # count as success so docs-only / CF-only / Node-only PRs still pass.
   verify:
-    needs: [changes, docs, web, cf, node, release-check, lint]
+    needs: [changes, docs, web, cf, node, fvdd, release-check, lint]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -723,6 +801,7 @@ jobs:
           echo "web=${{ needs.web.result }}"
           echo "cf=${{ needs.cf.result }}"
           echo "node=${{ needs.node.result }}"
+          echo "fvdd=${{ needs.fvdd.result }}"
           echo "release-check=${{ needs.release-check.result }}"
           echo "lint=${{ needs.lint.result }}"
           echo "meta_only=${{ needs.changes.outputs.meta_only }}"
@@ -744,6 +823,7 @@ jobs:
           check web "${{ needs.web.result }}"
           check cf "${{ needs.cf.result }}"
           check node "${{ needs.node.result }}"
+          check fvdd "${{ needs.fvdd.result }}"
           check release-check "${{ needs.release-check.result }}"
           check lint "${{ needs.lint.result }}"
 

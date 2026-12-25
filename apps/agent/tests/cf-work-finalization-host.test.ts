@@ -161,8 +161,8 @@ it("leased stopping still completes storage without stopping or renewing the Wor
  expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
  const after=await f.sql.prepare("SELECT claim_at,claim_generation,claim_worker_id FROM managed_environment_work WHERE id=?").bind(f.workId).first();expect(after).toEqual(before);
 });
-it("native FUSE without an awaited drain port is explicitly unavailable, not an empty cold sync",async()=>{
- const f=await fixture();Object.assign(f.configured,{R2_ACCESS_KEY_ID:"configured-parent"});
+it("invalid OMA gateway endpoint fails closed instead of falling back to an empty cold sync",async()=>{
+ const f=await fixture();Object.assign(f.configured,{OMA_STORAGE_GATEWAY_ENDPOINT:"not-a-url"});
  expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(502);expect(remote.snapshots).toBe(0);
 });
 it("never publishes artifacts for a forged terminal id",async()=>{
@@ -171,9 +171,9 @@ it("never publishes artifacts for a forged terminal id",async()=>{
 });
 
 function nativeConfig(f: Awaited<ReturnType<typeof fixture>>) {
- Object.assign(f.configured,{R2_ACCESS_KEY_ID:"parent",R2_SECRET_ACCESS_KEY:"secret",CLOUDFLARE_ACCOUNT_ID:"account",R2_ENDPOINT:"https://account.r2.cloudflarestorage.com",MEMORY_BUCKET_NAME:"memory",FILES_BUCKET_NAME:"files"});
+ Object.assign(f.configured,{OMA_STORAGE_GATEWAY_ENDPOINT:"https://control.test"});
 }
-it("native E2B waits for real drain receipt before checkpoint and terminal ACK",async()=>{
+it("native E2B drains :oma: mounts (never :s3:) and waits for real drain receipt before checkpoint and terminal ACK",async()=>{
  const f=await fixture();nativeConfig(f);
  let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>enter=r),gate=new Promise<void>(r=>release=r);
  remote.drain=async()=>{enter();await gate;};
@@ -183,6 +183,12 @@ it("native E2B waits for real drain receipt before checkpoint and terminal ACK",
  expect(done).toBe(false);expect(remote.snapshots).toBe(0);
  expect((await f.sql.prepare("SELECT id FROM managed_session_events WHERE session_id=? AND type='session.status_idle'").bind(f.sessionId).all()).results).toEqual([]);
  release();expect((await pending).status).toBe(200);
+ const drainCommand = remote.commands.find(cmd => cmd.includes("OMA_RCLONE_DRAIN_V1"));
+ expect(drainCommand).toBeDefined();
+ expect(drainCommand).toContain(`:oma:outputs/t/default/session-outputs/${f.sessionId}`);
+ expect(drainCommand).toContain('"endpoint":"https://control.test"');
+ expect(drainCommand).toContain(`"sessionId":"${f.sessionId}"`);
+ expect(drainCommand).not.toContain(":s3:");
  expect(remote.snapshots).toBe(1);expect(remote.deleted).toEqual([]);
 });
 it("CAS loser deletes only its own newly allocated E2B snapshot",async()=>{
@@ -236,4 +242,119 @@ it.each(["omitted-access", "readonly-mode"])("refuses canonical resource disagre
  if(kind==="readonly-mode")await runInDurableObject(f.stub,async(_instance,state)=>{const prior=state.storage.kv.get("e2b_sandbox_state") as Record<string,unknown>;state.storage.kv.put("e2b_sandbox_state",{...prior,stores:[{storeId:"wrong-prefix",storeName:"project-notes",readOnly:false}]});});
  const result=await f.send("work-checkpoint",{turnId:"input",revision:3});
  expect(result.status).toBe(502);expect(remote.snapshots).toBe(0);
+});
+
+it("reuses completed E2B preparation across bounded checkpoint retries and finalize, then clears on publish",async()=>{
+ const f=await fixture();nativeConfig(f);
+ // First work-checkpoint runs drain + memory snapshot (response may drop while guest VM is paused).
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ // Bounded retry of work-checkpoint for exact same turn/holder reuses preparation without re-snapshotting.
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ // work-finalize also reuses preparation, commits terminal, and work-publish clears cached preparation.
+ const finalized=await f.send("work-finalize",{turnId:"input",revision:3,stopReason:{type:"end_turn"}});
+ expect(finalized.status,await finalized.clone().text()).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ const receipt=await finalized.json() as {revision:number;terminal:{eventId:string}};
+ expect((await f.send("work-publish",{turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId})).status).toBe(200);
+ await runInDurableObject(f.stub,async(_instance,state)=>{expect(state.storage.kv.get("e2b_work_prepared")).toBeUndefined();});
+ // A subsequent turn snapshots fresh.
+ const now=new Date();
+ const nextRevision=receipt.revision+2;
+ await f.sql.prepare("UPDATE managed_sessions SET revision=?,status='running' WHERE workspace_id='default' AND id=?").bind(nextRevision,f.sessionId).run();
+ await f.sql.prepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-2','user.message',?,?)")
+  .bind(f.sessionId,JSON.stringify({id:"input-2",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0,consumed_by_execution_id:"input-2"}}),+now).run();
+ expect((await f.send("work-checkpoint",{turnId:"input-2",revision:nextRevision})).status).toBe(200);
+ expect(remote.snapshots).toBe(2);
+});
+
+it("refuses cached E2B preparation reuse when claim generation or persisted snapshot changes",async()=>{
+ const f=await fixture();nativeConfig(f);
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ // Mutating latestSnapshot invalidates cached preparation and forces a fresh snapshot.
+ await runInDurableObject(f.stub,async(_instance,state)=>{
+  const prior=state.storage.kv.get("e2b_sandbox_state") as Record<string,unknown>;
+  state.storage.kv.put("e2b_sandbox_state",{...prior,latestSnapshot:{status:"taken",ref:{provider:"e2b",kind:"snapshot",ref:"other-snapshot"}}});
+ });
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(2);
+ // Stale Work claim generation still rejects immediately on retry without bypassing fences.
+ await f.sql.prepare("UPDATE managed_environment_work SET claim_generation=3 WHERE id=?").bind(f.workId).run();
+ expect([401,409]).toContain((await f.send("work-checkpoint",{turnId:"input",revision:3})).status);
+ expect(remote.snapshots).toBe(2);
+});
+
+it("accepts monotonic revision advance from queued next-turn input during in-flight work-publish",async()=>{
+ const f=await fixture();nativeConfig(f);
+ const finalized=await f.send("work-finalize",{turnId:"input",revision:3,stopReason:{type:"end_turn"}});
+ expect(finalized.status,await finalized.clone().text()).toBe(200);
+ const receipt=await finalized.json() as {revision:number;terminal:{eventId:string}};
+ // Simulate a client queueing Turn 2 immediately after observing session.status_idle
+ // while work-publish is already in flight inside SessionDO.
+ const now=new Date();
+ await runInDurableObject(f.stub,async(_instance,state)=>{
+  const owner=new SessionDO(state,f.configured as never);
+  await f.sql.prepare("UPDATE managed_sessions SET revision=? WHERE workspace_id='default' AND id=?").bind(receipt.revision+1,f.sessionId).run();
+  await f.sql.prepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-queued','user.message',?,?)")
+   .bind(f.sessionId,JSON.stringify({id:"input-queued",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0}}),+now).run();
+  const res=await owner.fetch(new Request("https://internal/__internal/work/finalization/publish",{
+   method:"POST",
+   headers:{"content-type":"application/json","x-oma-workspace-id":"default","x-oma-work-holder":"owner",authorization:`Bearer ${f.token}`},
+   body:JSON.stringify({turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId}),
+  }));
+  expect(res.status,await res.clone().text()).toBe(200);
+  expect(await res.json()).toEqual({type:"published"});
+  // Once a newer turn has actually been consumed, old-turn publish must still be refused.
+  await f.sql.prepare("UPDATE managed_session_events SET document=? WHERE session_id=? AND id='input-queued'")
+   .bind(JSON.stringify({id:"input-queued",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0,consumed_by_execution_id:"input-queued"}}),f.sessionId).run();
+  const refused=await owner.fetch(new Request("https://internal/__internal/work/finalization/publish",{
+   method:"POST",
+   headers:{"content-type":"application/json","x-oma-workspace-id":"default","x-oma-work-holder":"owner",authorization:`Bearer ${f.token}`},
+   body:JSON.stringify({turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId}),
+  }));
+  expect(refused.status).toBe(409);
+ });
+});
+
+it("retries torn D1 snapshot reads during SessionDO work-publish when queued Turn 2 bumps revision concurrently",async()=>{
+ const f=await fixture();
+ const finalized=await f.send("work-finalize",{turnId:"input",revision:3,stopReason:{type:"end_turn"}});
+ expect(finalized.status,await finalized.clone().text()).toBe(200);
+ const receipt=await finalized.json() as {revision:number;terminal:{eventId:string}};
+ const now=new Date();
+ await runInDurableObject(f.stub,async(_instance,state)=>{
+  let bumped=false;
+  const origPrepare=env.MAIN_DB!.prepare.bind(env.MAIN_DB!);
+  const racingDb=Object.create(env.MAIN_DB!);
+  racingDb.prepare=(query:string)=>{
+   const stmt=origPrepare(query);
+   if(!query.includes("FROM managed_session_events WHERE")) return stmt;
+   const origBind=stmt.bind.bind(stmt);
+   return Object.assign(Object.create(stmt),{bind:(...args:unknown[])=>{
+    const bound=origBind(...args);
+    const origAll=bound.all.bind(bound);
+    return Object.assign(Object.create(bound),{all:async()=>{
+     const res=await origAll();
+     if(!bumped){
+      bumped=true;
+      await origPrepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-queued','user.message',?,?)")
+       .bind(f.sessionId,JSON.stringify({id:"input-queued",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0}}),+now).run();
+      await origPrepare("UPDATE managed_sessions SET revision=? WHERE workspace_id='default' AND id=?").bind(receipt.revision+1,f.sessionId).run();
+     }
+     return res;
+    }});
+   }});
+  };
+  const owner=new SessionDO(state,{...f.configured,MAIN_DB:racingDb} as never);
+  const res=await owner.fetch(new Request("https://internal/__internal/work/finalization/publish",{
+   method:"POST",
+   headers:{"content-type":"application/json","x-oma-workspace-id":"default","x-oma-work-holder":"owner",authorization:`Bearer ${f.token}`},
+   body:JSON.stringify({turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId}),
+  }));
+  expect(res.status,await res.clone().text()).toBe(200);
+  expect(await res.json()).toEqual({type:"published"});
+  expect(bumped).toBe(true);
+ });
 });

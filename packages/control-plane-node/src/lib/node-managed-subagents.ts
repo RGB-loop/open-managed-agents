@@ -1,3 +1,4 @@
+import { narrowSubagentDomainTools } from "@open-managed-agents/domain/networking";
 import { turnSessionBudgetGate, type SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import { randomUUID } from "node:crypto";
 import { withSandboxExecutionGuard, type SandboxExecutor } from "@open-managed-agents/sandbox";
@@ -22,6 +23,7 @@ import {
   type SubagentThread,
   type SubagentTurnResult,
 } from "@open-managed-agents/session-subagents";
+import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import { createStrictlyIncreasingEventStamp, ManagedNodeHarnessRuntime } from "./node-managed-harness-runtime.js";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 
@@ -64,7 +66,16 @@ export function resolveManagedSubagentSession(session: Session, request: Managed
     case "disabled": throw new Error("Subagents are disabled");
     case "not_in_roster": throw new Error("Subagent is not in the configured multiagent roster");
     case "inline_disabled": throw new Error("Inline subagents are disabled");
-    case "member": return { ...session, agent: memberAgent(selection.agent as RosterMember & { type: "agent" }) };
+    case "member": {
+      const child = memberAgent(selection.agent as RosterMember & { type: "agent" });
+      return {
+        ...session,
+        agent: {
+          ...child,
+          tools: narrowSubagentDomainTools(session.agent.tools, child.tools),
+        },
+      };
+    }
     case "inline":
       return { ...session, agent: { ...structuredClone(session.agent), multiagent: null,
         name: request.name ?? session.agent.name,
@@ -101,8 +112,11 @@ interface SubagentsInput {
    */
   threadStartAdmission?: SessionWorkAdmissionPort;
   resolveSession?(request: ManagedNodeCreateSubagent): Promise<Session>;
+  toolDispatcherForThread?(threadId: string): ToolDispatcherPort | undefined;
   run(input: { session: Session; runtime: ManagedNodeHarnessRuntime; sandbox: SandboxExecutor; acceptedEvents: Extract<SessionEventView, { type: "user.message" }>[] }): Promise<void>;
   output(frame: unknown): Promise<void>;
+  /** Marks observable subagent output as forward progress for the parent attempt. */
+  markProgress?: () => void;
   clock: { now(): Date };
   ids: { nextEventId(): string };
 }
@@ -290,8 +304,11 @@ export class ManagedNodeSubagents implements ManagedNodeSubagentControl {
     const log = this.threadLog(thread.id);
     const before = log.length;
     const sandbox = withSandboxExecutionGuard(this.input.sandbox, { signal: abortSignal });
+    const toolDispatcher = this.input.toolDispatcherForThread?.(thread.id);
     const runtime = new ManagedNodeHarnessRuntime({ sessionThreadId: thread.id, initialEvents: [], events: childHistory(log),
       sandbox, abortSignal, clock: this.input.clock, ids: this.input.ids,
+      ...(this.input.markProgress !== undefined ? { markProgress: this.input.markProgress } : {}),
+      ...(toolDispatcher !== undefined ? { toolDispatcher } : {}),
       output: (raw) => {
         const frame = raw as Record<string, unknown>;
         const type = typeof frame.type === "string" && frame.type.startsWith("session.status_")

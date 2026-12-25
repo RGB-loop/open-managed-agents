@@ -9,19 +9,17 @@ import { createResourcesHandler, createArtifactsHandler, createSessionsHandler, 
 import { CapCliDeviceFlowApplicationService, McpOAuthCliService, McpOAuthApplicationService, SessionRuntimeHistoryApplicationService } from "@open-managed-agents/managed-agents-application";
 import { SqlSessionRuntimeHistorySource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { Hono } from "hono";
-import type { Context } from "hono";
 import { WorkerEntrypoint, env as workerEnv } from "cloudflare:workers";
 import type { Env } from "@open-managed-agents/shared";
 import { resolveAuthEmailPolicy } from "./auth-config";
 import {
   buildCfTenantDbProvider,
+  resolveTenantSql,
   servicesMiddleware,
   tenantDbMiddleware,
   getCfServicesForTenant,
 } from "@open-managed-agents/services";
 import {
-  buildAgentRoutes as buildLegacyAgentRoutes,
-  buildVaultRoutes as buildLegacyVaultRoutes,
   buildSessionRoutes,
   buildApiKeyRoutes,
   buildMeRoutes,
@@ -29,6 +27,8 @@ import {
   mintApiKeyOnStorage,
   buildSandboxImageRoutes,
   buildHarnessCatalogRoutes,
+  loadManagedSessionTrajectory,
+  formatManagedSessionTrajectory,
 } from "@open-managed-agents/http-routes";
 import { CLOUDFLARE_HARNESS_CATALOG } from "./routes/harnesses";
 import {
@@ -112,7 +112,11 @@ import {
   withMissingManagedSessionSchemaFallback,
 } from "./lib/managed-session-runtime-source";
 import {
+  createCfSessionRuntimeBackend,
   createCloudflareManagedAgentsApp,
+  createLazyCfStatelessSqlClient,
+  parseCfSessionBackendMode,
+  resolveCfStatelessSqlDialect,
 } from "@open-managed-agents/platform-cloudflare";
 import {
   HttpMcpOAuth,
@@ -124,7 +128,7 @@ import {
 } from "@open-managed-agents/managed-agents-adapters-http";
 import type { CredentialDocumentCipher } from "@open-managed-agents/credential-store-sql";
 import type { DeploymentResourceSecretCipher } from "@open-managed-agents/deployment-store-sql";
-import type { EnvironmentWorkSecretCipher } from "@open-managed-agents/environment-work-store-sql";
+import { SqlEnvironmentWorkStore, type EnvironmentWorkSecretCipher } from "@open-managed-agents/environment-work-store-sql";
 import {
   SqlMcpOAuthCliStore,
   SqlDeploymentAgentSource,
@@ -140,15 +144,26 @@ import {
   SqlSessionEventPersistence,
 } from "@open-managed-agents/managed-agents-adapters-sql";
 import { BlobFileContentStore } from "@open-managed-agents/managed-agents-adapters-blob";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
-import { authenticateSandboxEgress, authenticateSandboxEgressSha256, issueSandboxToken, sandboxHarnessPlacement, sandboxTokenScopeFor, type SessionExecutionAttemptRef } from "@open-managed-agents/sandbox-gateway";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { CfD1SqlClient, sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import {
+  authenticateSandboxEgress,
+  authenticateSandboxEgressSha256,
+  EGRESS_CA_CIPHER_PURPOSE,
+  issueSandboxToken,
+  sandboxHarnessPlacement,
+  sandboxTokenScopeFor,
+  type SessionExecutionAttemptRef,
+} from "@open-managed-agents/sandbox-gateway";
 import { cfAcpExecutionChannels, cfAcpExecutionChannelsResult } from "./lib/cf-acp-execution-capability";
 import type { ManagedAcpExecutionChannels, ManagedAcpExecutionChannelsRequest, ManagedAcpExecutionChannelsResult } from "@open-managed-agents/shared";
 import { cfSandboxTokenStore } from "./lib/cf-sandbox-token-store";
+import { invalidateCfWorkTokenForSession, invalidateCfWorkTokenForWork } from "./lib/cf-work-token-lookup";
 import { issueCfSandboxTokenResult } from "./lib/cf-sandbox-token-rpc";
 import type { SandboxTokenIssueRequest, SandboxTokenIssueResult } from "@open-managed-agents/shared";
 import { isSessionExecutionFenceActive } from "@open-managed-agents/session-runtime/execution-lease";
 import { createSqlSessionExecutionLeases } from "@open-managed-agents/session-runtime-sql/execution-lease";
+import { isToolRequestSandboxFenceActive, isToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
   createCfShardPoolService,
   createCfTenantShardDirectoryService,
@@ -160,6 +175,7 @@ import {
 } from "@open-managed-agents/shared";
 import { toEnvironmentConfig } from "@open-managed-agents/environments-store";
 import { authMiddleware } from "./auth";
+import { sandboxStorageRoutes } from "./routes/sandbox-storage";
 import { rateLimitMiddleware, authRateLimitMiddleware } from "./rate-limit";
 import { cfRouteServices } from "./lib/cf-route-services";
 import { cfDreamCredentialResolver } from "./lib/workspace-model-credentials";
@@ -167,6 +183,13 @@ import { cfApiKeyStorage } from "./lib/cf-api-key-storage";
 import { CfSessionRouter } from "./lib/cf-session-router";
 import { CfManagedRuntimeFetcher } from "./lib/cf-managed-runtime-fetcher";
 import { CfManagedSessionRuntimeAdapter } from "./lib/cf-managed-session-runtime";
+import { dispatchCfSessionWakeupBatch } from "./lib/cf-session-wakeup-queue";
+import {
+  createCfQueue,
+  isSessionExecutionWakeupMessage,
+  type CfBatch,
+  type SessionExecutionWakeupMessage,
+} from "@open-managed-agents/queue";
 import { buildCfManagedSandboxExecRoutes, execCfManagedSandbox } from "./lib/cf-managed-sandbox-exec";
 import { registerCfEvalDeps } from "./eval-runner";
 import { createManagedEvalRuntime, EvalBenchmarkStore } from "@open-managed-agents/evals-runner";
@@ -188,7 +211,7 @@ import {
   inProcessDreamExecutionSchedulerModule,
   LocalTunnelProvisioner,
   ManagedMemorySnapshotMaterializer,
-  SealedEnvironmentWorkSessionCredentialIssuer,
+  EnvironmentWorkSessionTokenIssuer,
   StandardWebhookEnvironmentWorkWakeup,
   DeduplicatingDreamCurator,
   WebCryptoTunnelCertificateAuthority,
@@ -206,21 +229,14 @@ import {
 import { cfSessionCreateAdmission } from "./lib/cf-session-create-admission";
 import { cfSessionWorkAdmission } from "./lib/cf-session-work-admission";
 import type { KvStore } from "@open-managed-agents/kv-store";
-import { validateAgentLimits } from "./lib/limits";
 import { listMemberships, hasMembership } from "./auth-config";
 import legacyEnvironmentsRoutes from "./routes/environments";
-import capCliOauthRoutes from "./routes/cap-cli-oauth";
-import legacyMemoryRoutes from "./routes/memory";
-import dreamsRoutes from "./routes/dreams";
-import legacyFilesRoutes from "./routes/files";
-import legacySkillsRoutes from "./routes/skills";
 import modelCardsRoutes from "./routes/model-cards";
 import clawhubRoutes from "./routes/clawhub";
 import evalsRoutes from "./routes/evals";
 import costReportRoutes from "./routes/cost-report";
 import internalRoutes from "./routes/internal";
 import integrationsRoutes from "./routes/integrations";
-import { runtimesRoutes, runtimeDaemonRoutes, authenticateRuntimeToken } from "./routes/runtimes";
 import statsRoutes from "./routes/stats";
 import inferenceProxyRoutes from "./routes/inference-proxy";
 import mcpProxyRoutes, { cfMcpProxyPorts } from "./routes/mcp-proxy";
@@ -231,13 +247,10 @@ import {
   type McpProxyPorts,
 } from "@open-managed-agents/http-routes/proxy";
 import { createBuiltinCapDeviceFlow } from "@open-managed-agents/oma-cap-adapter";
-import {
-  resolveGithubCredentials,
-  resolveManagedGithubCredentials,
-} from "./lib/github-creds";
+import { resolveManagedGithubCredentials } from "./lib/github-creds";
 import { buildCfScheduler } from "./lib/cf-scheduler-jobs";
 import { buildCfMemoryQueue, dispatchCfMemoryQueueBatch } from "./lib/cf-queue-handlers";
-import { logError, logWarn, recordEvent, errFields } from "@open-managed-agents/shared";
+import { log, logError, logWarn, recordEvent, errFields } from "@open-managed-agents/shared";
 import { globalErrorHandler, requestMetricsMiddleware } from "./lib/observability";
 import { errorEnvelopeMiddleware } from "./lib/error-envelope";
 import type { R2EventMessage } from "@open-managed-agents/shared";
@@ -320,20 +333,26 @@ app.use("/v1/oma/oauth/callback", buildMcpOAuthCliCallback((context) => managedM
 
 // Session-scoped credential relay authenticates the sandbox token
 // (Basic <sessionId>:<token>, scope all or egress), never ambient API credentials.
+let cfEgressSignRateLimit: import("@open-managed-agents/managed-credential-resolver").EgressSignRateLimiter | undefined;
 app.route("/v1/oma/egress", buildCredentialEgressRoutes(async context => {
   const env = (context as AppCtx).env;
   if (!env.PLATFORM_ROOT_SECRET) throw new Error("Credential relay is not configured");
-  const { createCredentialEgressRelay } = await import("@open-managed-agents/managed-credential-resolver");
+  const { createCredentialEgressRelay, createEgressSignRateLimiter } = await import("@open-managed-agents/managed-credential-resolver");
+  const { resolveCloudflareEgressNetworkingPolicy } = await import("./lib/egress-networking-policy");
+  cfEgressSignRateLimit ??= createEgressSignRateLimiter();
   const store = cfSandboxTokenStore(env);
   return createCredentialEgressRelay({
     authenticate: authorization => authenticateSandboxEgress(store, authorization),
+    egressCaCipher: new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE),
+    signRateLimit: cfEgressSignRateLimit,
+    networkingPolicy: async (scope) => resolveCloudflareEgressNetworkingPolicy(await buildCfTenantDbProvider(env).resolve(scope.workspaceId), scope),
     credentials: {
       outboundTarget: async (scope, hostname) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(scope.workspaceId)).outboundTarget(scope, hostname),
       forward: async (workspaceId, target, send) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(workspaceId)).forward(workspaceId, target, send),
       sandboxEgress: async (scope, hostname) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(scope.workspaceId)).sandboxEgress(scope, hostname),
     },
     send: request => fetch(request),
-    log: { warn: (fields, message) => logWarn(fields, message) },
+    log: { info: (fields, message) => log(fields, message), warn: (fields, message) => logWarn(fields, message) },
   });
 }));
 
@@ -398,12 +417,62 @@ app.all("/v1/oma/sessions/:sessionId/custom-tools/:turnId/mcp", async c => {
 // API routes (require authentication)
 // Observation authenticates independently, before cookie auth can self-heal.
 app.all(WORK_PHYSICAL_OBSERVATION_ROUTE, c => handleWorkPhysicalObservation(c.req.raw, c.env));
+for (const action of ["claim", "heartbeat", "complete"] as const) {
+  app.post("/v1/oma/sessions/:sessionId/tool-requests/" + action, async c => {
+    const { cfToolRequestRoutes } = await import("./lib/cf-tool-requests");
+    const url = new URL(c.req.url);
+    url.pathname = "/" + encodeURIComponent(c.req.param("sessionId") ?? "") + "/tool-requests/" + action;
+    return cfToolRequestRoutes(c.env).fetch(new Request(url, c.req.raw));
+  });
+}
 app.use("/v1/*", authMiddleware);
 app.use("/v1/*", rateLimitMiddleware);
 // Resolve the per-tenant D1 database for this request. Phase 1: returns the
 // shared MAIN_DB for every tenant (zero behaviour change). Phase 4: routes
 // to per-tenant bindings published by the CICD sync script.
 app.use("/v1/*", tenantDbMiddleware);
+// Single-DB stateless runtime binding with ref-counted release so normal REST
+// requests and long-lived SSE streams share one connection pool and never leak it.
+app.use("/v1/*", async (c, next) => {
+  if (parseCfSessionBackendMode((c.env as Env).OMA_CF_SESSION_BACKEND) !== "stateless") {
+    await next();
+    return;
+  }
+  const scoped = c as unknown as AppCtx;
+  const fallbackSql = resolveTenantSql(scoped.var);
+  const statelessDb = createLazyCfStatelessSqlClient(scoped.env, fallbackSql);
+  let activeLeases = 1;
+  let closed = false;
+  const release = () => {
+    activeLeases = Math.max(0, activeLeases - 1);
+    if (activeLeases === 0 && !closed) {
+      closed = true;
+      const closing = statelessDb.close().catch(() => undefined);
+      try {
+        scoped.executionCtx.waitUntil(closing);
+      } catch {
+        void closing;
+      }
+    }
+  };
+  const retain = () => {
+    activeLeases += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      release();
+    };
+  };
+  scoped.set("tenantSql", statelessDb.sql);
+  scoped.set("tenantSqlDialect", statelessDb.dialect);
+  scoped.set("retainTenantSql", retain);
+  try {
+    await next();
+  } finally {
+    release();
+  }
+});
 // Build the platform-agnostic service container once per request and stash it
 // on c.var.services. Wiring (CF / Postgres / SQLite) lives in
 // packages/services — routes only see the abstract Services interface.
@@ -434,56 +503,27 @@ type AppCtx = import("hono").Context<{
     tenant_id: string;
     user_id?: string;
     auth_credential?: ApiKeyResolution["credential"];
+    sandbox_session?: import("@open-managed-agents/sandbox-gateway").SandboxTokenSession;
     services: import("@open-managed-agents/services").Services;
     tenantDb: D1Database;
+    tenantSql?: SqlClient;
+    tenantSqlDialect?: "postgres" | "sqlite";
+    retainTenantSql?: () => () => void;
   };
 }>;
 
 const cfRouteServicesFromCtx = (c: AppCtx) =>
   cfRouteServices(c as never);
 
-const legacyAgentsRoutes = new Hono<{
-  Bindings: Env;
-  Variables: { tenant_id: string; user_id?: string };
-}>().all("*", (c) => {
-  const ctx = c as unknown as AppCtx;
-  const services = ctx.var.services;
-  const app = buildLegacyAgentRoutes({
-    application: managedCoreApplicationFor(ctx).port(managedAgentsPortTokens.agents),
-    services: () => cfRouteServicesFromCtx(ctx),
-    validateModel: async (tenantId, model) => {
-      const cards = await services.modelCards.list({ tenantId });
-      const active = cards.filter((card) => card.archived_at === null);
-      if (active.length === 0) return { valid: true };
-      const modelId = typeof model === "string" ? model : model.id;
-      const match = active.find((card) => card.model_id === modelId);
-      if (!match) {
-        return {
-          valid: false,
-          error: `No model card with model_id "${modelId}". Create a card with that handle, or set agent.model to an existing card's model_id.`,
-        };
-      }
-      return { valid: true };
-    },
-    validateAgentLimits: (body) =>
-      validateAgentLimits(body as Parameters<typeof validateAgentLimits>[0]),
-    hasActiveSessionsByAgent: async (tenantId, agentId) =>
-      await services.sessions.hasActiveByAgent({ tenantId, agentId }) ||
-      (await new CfD1SqlClient(ctx.var.tenantDb).prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND agent_id = ? AND archived_at IS NULL LIMIT 1").bind(tenantId, agentId).first()) !== null,
-    hasActiveEvalsByAgent: (tenantId, agentId) =>
-      services.evals.hasActiveByAgent({ tenantId, agentId }),
-  });
-  return invokePackage(c, app);
-});
-
 function managedCoreApplicationFor(context: { var: unknown }) {
   const request = context.var as {
     tenant_id: string;
-    tenantDb: D1Database;
+    tenantDb?: D1Database;
+    tenantSql?: SqlClient;
   };
   return createCloudflareManagedAgentsApp({
     workspaceId: request.tenant_id,
-    sql: new CfD1SqlClient(request.tenantDb),
+    sql: resolveTenantSql(request),
   }, {
     features: {
       preset: "none",
@@ -527,12 +567,12 @@ const managedEnvironmentsRoutes = buildManagedEnvironmentRoutes((context) => {
 
 function managedFilesApplicationFor(input: {
   workspaceId: string;
-  tenantDb: D1Database;
+  tenantDb: SqlClient | D1Database;
   blobs: NonNullable<import("@open-managed-agents/services").Services["filesBlob"]>;
 }) {
   return createCloudflareManagedAgentsApp({
     workspaceId: input.workspaceId,
-    sql: new CfD1SqlClient(input.tenantDb),
+    sql: sqlClientFromD1(input.tenantDb),
     fileContent: new BlobFileContentStore(input.blobs),
   }, {
     features: { preset: "none", files: true },
@@ -547,14 +587,15 @@ function managedFilesApplicationFor(input: {
 const managedFilesRoutes = buildManagedFileRoutes((context) => {
   const request = context.var as {
     tenant_id: string;
-    tenantDb: D1Database;
+    tenantDb?: D1Database;
+    tenantSql?: SqlClient;
     services: import("@open-managed-agents/services").Services;
   };
   const blobs = request.services.filesBlob;
   if (blobs === null) {
     throw new Error("FILES_BUCKET binding is required for managed Files");
   }
-  const files = managedFilesApplicationFor({ workspaceId: request.tenant_id, tenantDb: request.tenantDb, blobs });
+  const files = managedFilesApplicationFor({ workspaceId: request.tenant_id, tenantDb: resolveTenantSql(request), blobs });
   const bucket = (workerEnv as unknown as Env).FILES_BUCKET;
   if (!bucket) return files;
   return withPublishedSessionFiles(files, { workspaceId: request.tenant_id, service: request.services.files,
@@ -573,7 +614,8 @@ const managedMemoryStoresRoutes = buildManagedMemoryStoreRoutes((context) => {
 });
 
 const managedMemoryContent = new WebCryptoMemoryContentDescriptor();
-function managedMemoryActor(userId: string | undefined) {
+function managedMemoryActor(userId: string | undefined, sessionId?: string) {
+  if (sessionId !== undefined) return { kind: "session" as const, sessionId };
   return userId === undefined
     ? { kind: "api" as const, apiKeyId: "self_hosted" }
     : { kind: "user" as const, userId };
@@ -590,19 +632,21 @@ const managedMemoryVersionsRoutes = buildManagedMemoryVersionRoutes((context) =>
 function managedMemoriesApplicationFor(ctx: AppCtx) {
   return managedMemoriesApplication(
     ctx.var.tenant_id,
-    ctx.var.tenantDb,
+    resolveTenantSql(ctx.var),
     ctx.env.MEMORY_BUCKET,
     ctx.var.user_id,
+    ctx.var.sandbox_session?.sessionId,
   );
 }
 
 function managedMemoriesApplication(
   workspaceId: string,
-  tenantDb: D1Database,
+  tenantDb: SqlClient | D1Database,
   bucket: Env["MEMORY_BUCKET"],
   userId?: string,
+  sessionId?: string,
 ) {
-  const client = new CfD1SqlClient(tenantDb);
+  const client = sqlClientFromD1(tenantDb);
   return createCloudflareManagedAgentsApp({
     workspaceId,
     sql: client,
@@ -631,7 +675,7 @@ function managedMemoriesApplication(
       providePort(memoryContentDescriptorPort, managedMemoryContent),
       providePort(
         memoryVersionActorPort,
-        managedMemoryActor(userId),
+        managedMemoryActor(userId, sessionId),
       ),
     ],
   });
@@ -648,9 +692,9 @@ function nextManagedSkillVersion(): string {
 }
 function managedSkillsApplication(
   workspaceId: string,
-  tenantDb: D1Database,
+  tenantDb: SqlClient | D1Database,
 ) {
-  const client = new CfD1SqlClient(tenantDb);
+  const client = sqlClientFromD1(tenantDb);
   return createCloudflareManagedAgentsApp({
     workspaceId,
     sql: client,
@@ -673,7 +717,7 @@ function managedSkillsApplication(
   });
 }
 function managedSkillsApplicationFor(ctx: AppCtx) {
-  return managedSkillsApplication(ctx.var.tenant_id, ctx.var.tenantDb);
+  return managedSkillsApplication(ctx.var.tenant_id, resolveTenantSql(ctx.var));
 }
 const managedSkillsRoutes = buildManagedSkillRoutes((context) =>
   managedSkillsApplicationFor(context as unknown as AppCtx)
@@ -684,20 +728,15 @@ const managedSkillVersionsRoutes = buildManagedSkillVersionRoutes((context) =>
     .port(managedAgentsPortTokens.skillVersions),
 );
 
-const legacyVaultsRoutes = new Hono<{ Bindings: Env; Variables: { tenant_id: string } }>().all("*", (c) => {
-  const ctx = c as unknown as AppCtx;
-  const app = buildLegacyVaultRoutes({ services: () => cfRouteServicesFromCtx(ctx) });
-  return invokePackage(c, app);
-});
-
 function managedVaultsPortFor(context: AppCtx) {
   const request = context.var as {
     tenant_id: string;
-    tenantDb: D1Database;
+    tenantDb?: D1Database;
+    tenantSql?: SqlClient;
   };
   return createCloudflareManagedAgentsApp({
     workspaceId: request.tenant_id,
-    sql: new CfD1SqlClient(request.tenantDb),
+    sql: resolveTenantSql(request),
   }, {
     features: { preset: "none", vaults: true },
     clock: { now: () => new Date() },
@@ -712,10 +751,10 @@ const managedVaultsRoutes = buildManagedVaultRoutes(context => managedVaultsPort
 
 const managedCredentialValidation = new McpOAuthCredentialValidationProbe();
 function managedCredentialsPortFor(context: AppCtx) {
-  const request = context.var as { tenant_id: string; tenantDb: D1Database };
-  return managedCredentialsPortOn(context.env, request.tenant_id, request.tenantDb);
+  const request = context.var as { tenant_id: string; tenantDb?: D1Database; tenantSql?: SqlClient };
+  return managedCredentialsPortOn(context.env, request.tenant_id, resolveTenantSql(request));
 }
-function managedCredentialsPortOn(env: Env, workspaceId: string, tenantDb: D1Database) {
+function managedCredentialsPortOn(env: Env, workspaceId: string, tenantDb: SqlClient | D1Database) {
   const credentialCrypto = env.PLATFORM_ROOT_SECRET === undefined
     ? null
     : new WebCryptoAesGcm(
@@ -742,7 +781,7 @@ function managedCredentialsPortOn(env: Env, workspaceId: string, tenantDb: D1Dat
   };
   return createCloudflareManagedAgentsApp({
     workspaceId,
-    sql: new CfD1SqlClient(tenantDb),
+    sql: sqlClientFromD1(tenantDb),
     credentialCipher: cipher,
     credentialValidation: managedCredentialValidation,
   }, {
@@ -777,7 +816,7 @@ const managedCapCliDeviceFlowRoutes = buildCapCliDeviceFlowRoutes((context) => {
 });
 
 // OpenMA extension: browser MCP OAuth that ends in a managed mcp_oauth credential.
-function managedMcpOAuthOn(env: Env, workspaceId: string, tenantDb: D1Database) {
+function managedMcpOAuthOn(env: Env, workspaceId: string, tenantDb: SqlClient | D1Database) {
   const secret = env.PLATFORM_ROOT_SECRET;
   if (secret === undefined) {
     throw new Error("PLATFORM_ROOT_SECRET is required for managed Vault credentials");
@@ -799,7 +838,7 @@ function managedMcpOAuthOn(env: Env, workspaceId: string, tenantDb: D1Database) 
 }
 const managedMcpOAuthRoutes = buildMcpOAuthRoutes((context) => {
   const ctx = context as AppCtx;
-  return managedMcpOAuthOn(ctx.env, ctx.var.tenant_id, ctx.var.tenantDb);
+  return managedMcpOAuthOn(ctx.env, ctx.var.tenant_id, resolveTenantSql(ctx.var));
 }, { consoleOrigins: (context) => parseConsoleOrigins((context as AppCtx).env.CONSOLE_ORIGINS) });
 function managedMcpOAuthCliFor(env: Env) {
   if (!env.PLATFORM_ROOT_SECRET) throw new Error("PLATFORM_ROOT_SECRET is required for MCP OAuth");
@@ -898,42 +937,6 @@ const tenantsRoutes = new Hono<{
   return invokePackage(c, app);
 });
 
-/**
- * OMA queue extension for Managed sessions: remove one queued user.message
- * before it is absorbed. Mid-run accept already steers into the current turn
- * at the next LLM/tool-call boundary (no explicit /pending/.../steer).
- * The SessionDO owns the queue; it updates the D1 execution outbox and
- * broadcasts `system.user_message_cancelled` (and steered frames from
- * takeSteeringInputs) that openma-common decodes into OpenMA queue-lifecycle
- * events.
- */
-const managedSessionQueueRoutes = new Hono<{
-  Bindings: Env;
-  Variables: { tenant_id: string; tenantDb: D1Database };
-}>();
-async function forwardManagedQueueCancel(
-  c: Context<{ Bindings: Env; Variables: { tenant_id: string; tenantDb: D1Database } }>,
-): Promise<Response> {
-  const sessionId = c.req.param("sessionId") ?? "";
-  const eventId = c.req.param("eventId") ?? "";
-  const workspaceId = c.var.tenant_id;
-  const row = await c.var.tenantDb
-    .prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND id = ? LIMIT 1")
-    .bind(workspaceId, sessionId)
-    .first();
-  if (!row) return c.json({ error: "Session not found" }, 404);
-  const res = await new CfManagedRuntimeFetcher(c.env).fetch(
-    `https://managed-runtime/sessions/${encodeURIComponent(sessionId)}/pending/${encodeURIComponent(eventId)}`,
-    { method: "DELETE", headers: { "x-oma-workspace-id": workspaceId } },
-  );
-  return new Response(await res.text(), {
-    status: res.status,
-    headers: { "content-type": "application/json" },
-  });
-}
-managedSessionQueueRoutes.delete("/:sessionId/pending/:eventId", (c) =>
-  forwardManagedQueueCancel(c));
-
 const legacySessionsRoutes = new Hono<{
   Bindings: Env;
   Variables: { tenant_id: string; user_id?: string };
@@ -957,12 +960,23 @@ const legacySessionsRoutes = new Hono<{
     outputs: cfOutputsAdapter(env),
     debugRecoveryToken: (env as { DEBUG_TOKEN?: string }).DEBUG_TOKEN,
     lifecycle: cfSessionLifecycle(c as never),
+    loadManagedTrajectory: ({ tenantId: workspaceId, sessionId }) => {
+      const ports = managedSessionsCompositionFor(ctx).portsFor(workspaceId);
+      return loadManagedSessionTrajectory({
+        sessions: ports.sessions,
+        sessionEvents: ports.sessionEvents,
+        environments: managedCoreApplicationFor(ctx).port(
+          managedAgentsPortTokens.environments,
+        ),
+        sessionId,
+      });
+    },
   });
   return invokePackage(c, app);
 });
 
 function managedSessionEnvironmentSource(
-  client: CfD1SqlClient,
+  client: SqlClient,
 ): SessionEnvironmentSourcePort {
   const persistedEnvironments = new SqlSessionEnvironmentSource(client);
   return {
@@ -989,12 +1003,68 @@ function managedSessionEnvironmentSource(
 }
 
 function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsComposition {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const backendMode = parseCfSessionBackendMode(ctx.env.OMA_CF_SESSION_BACKEND);
+  const baseSql = resolveTenantSql(ctx.var);
+  const directStatelessDb =
+    backendMode === "stateless" && ctx.var.tenantSqlDialect === undefined
+      ? createLazyCfStatelessSqlClient(ctx.env, baseSql)
+      : null;
+  const client = directStatelessDb ? directStatelessDb.sql : baseSql;
+  const dialect =
+    backendMode === "stateless"
+      ? (directStatelessDb?.dialect ?? ctx.var.tenantSqlDialect ?? resolveCfStatelessSqlDialect(ctx.env))
+      : "sqlite";
   const environments = managedSessionEnvironmentSource(client);
-  const runtime = new CfManagedSessionRuntimeAdapter(
-    new CfManagedRuntimeFetcher(ctx.env),
-    () => cfSandboxImageCatalog(ctx.env as unknown as { SANDBOX_IMAGES?: string }),
-  );
+  const runtime =
+    backendMode === "do"
+      ? createCfSessionRuntimeBackend({
+          mode: "do",
+          doRuntime: new CfManagedSessionRuntimeAdapter(
+            new CfManagedRuntimeFetcher(ctx.env),
+            () => cfSandboxImageCatalog(ctx.env as unknown as { SANDBOX_IMAGES?: string }),
+            ctx.env.SESSION_WAKEUP_QUEUE
+              ? {
+                  wakeupQueue: createCfQueue<SessionExecutionWakeupMessage>({
+                    binding: ctx.env.SESSION_WAKEUP_QUEUE,
+                  }),
+                  onWakeupPublishError: (err, msg) => {
+                    logError(
+                      { op: "cf.session_wakeup.publish_failed", session_id: msg.sessionId, err },
+                      "failed to publish fallback session execution wakeup",
+                    );
+                  },
+                }
+              : undefined,
+          ),
+        })
+      : createCfSessionRuntimeBackend({
+          mode: "stateless",
+          sql: client,
+          dialect,
+          streamSignal: ctx.req.raw.signal,
+          onRetainStream: ctx.var.retainTenantSql,
+          onStreamClose: directStatelessDb ? () => directStatelessDb.close() : undefined,
+          onWake: async (hint) => {
+            if (!ctx.env.HOST_BRAIN_QUEUE) return;
+            const queue = ctx.env.HOST_BRAIN_QUEUE as unknown as {
+              send(message: unknown): Promise<void>;
+            };
+            const sendPromise = queue
+              .send({
+                kind: "stateless_brain",
+                workspaceId: hint.workspaceId,
+                sessionId: hint.sessionId,
+                threadId: hint.threadId,
+                reason: hint.reason,
+              })
+              .catch(() => undefined);
+            try {
+              ctx.executionCtx.waitUntil(sendPromise);
+            } catch {
+              await sendPromise;
+            }
+          },
+        });
   const workspaceId = ctx.var.tenant_id;
   const selfHostedWork = managedEnvironmentWorkApplicationFor(ctx)
     .port(environmentSessionWorkEnqueuerPort);
@@ -1002,16 +1072,30 @@ function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsCompositi
   const services = (ctx.var as unknown as { services: { kv: KvStore } }).services;
   return new SqlManagedSessionsComposition({
     client,
-    workInputs: { sourcePositionsValidated: true, dialect: "sqlite" },
-    // Rate limit + daily cap + optional usage-meter port, evaluated by the shared
-    // Sessions application before any Session row or work is persisted.
-    admission: cfSessionCreateAdmission(ctx.env, services.kv),
+    workInputs: { sourcePositionsValidated: true, dialect },
+    onSessionChanged: ({ workspaceId: changedWorkspaceId, sessionId }) => {
+      invalidateCfWorkTokenForSession(changedWorkspaceId, sessionId);
+    },
+    // Rate limit + daily cap + optional usage-meter port + white-box workspace
+    // quota + Vault sandbox credential egress & env-name conflict admission,
+    // evaluated by the shared Sessions application before any Session row or
+    // work is persisted.
+    admission: cfSessionCreateAdmission(ctx.env, services.kv, {
+      credentialIds: (scope) =>
+        ctx.env.PLATFORM_ROOT_SECRET
+          ? createManagedCredentialResolver(ctx.env, client).sandboxCredentialIds(scope)
+          : Promise.resolve([]),
+      envNames: (scope) =>
+        ctx.env.PLATFORM_ROOT_SECRET
+          ? createManagedCredentialResolver(ctx.env, client).sandboxEnvNames(scope)
+          : Promise.resolve([]),
+    }, { sql: client }),
     // Optional generic host hook for new turns on existing Sessions.
     workAdmission: cfSessionWorkAdmission(ctx.env),
     // Event acceptance and runtime work admission must share one D1 batch.
     // SessionDO is only an execution host; a failed service-binding wakeup
     // therefore cannot erase already accepted work.
-    executionOutbox: true,
+    executionOutbox: backendMode === "do",
     environments,
     lifecycle: new EnvironmentAwareSessionLifecycleRouter({
       environments,
@@ -1126,6 +1210,19 @@ const managedSessionsRoutes = new Hono<{
         workspaceId: () => ctx.var.tenant_id,
         store: cfOutputsAdapter(ctx.env),
       },
+      trajectory: {
+        workspaceId: () => ctx.var.tenant_id,
+        load: (_workspaceId, sessionId, format) =>
+          formatManagedSessionTrajectory({
+            sessions: ports.sessions,
+            sessionEvents: ports.sessionEvents,
+            environments: managedCoreApplicationFor(ctx).port(
+              managedAgentsPortTokens.environments,
+            ),
+            sessionId,
+            format,
+          }),
+      },
     }),
   );
 });
@@ -1175,7 +1272,12 @@ const managedRuntimeIngressRoutes = new Hono<{
   }
   if (result.type === "not_found") return c.json({ error: "Session not found" }, 404);
   if (result.type === "forbidden") return c.json({ error: "Forbidden" }, 403);
-  return c.json({ error: result.type }, 409);
+  return c.json(
+    "reason" in result && result.reason !== undefined
+      ? { error: result.type, reason: result.reason }
+      : { error: result.type },
+    409,
+  );
 });
 
 const managedDeploymentSchedulePlanner = new CronDeploymentSchedulePlanner();
@@ -1239,7 +1341,7 @@ function managedEnvironmentWorkCipherFor(
 }
 
 function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const platformRootSecret = ctx.env.PLATFORM_ROOT_SECRET;
   if (!platformRootSecret) {
     throw new Error(
@@ -1257,12 +1359,22 @@ function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
         nextEventId: () => `whe_${crypto.randomUUID().replaceAll("-", "")}`,
       })
     : null;
+  const environmentWorkStore = new SqlEnvironmentWorkStore(
+    client,
+    managedEnvironmentWorkCipherFor(ctx),
+    {
+      onMutate: ({ workspaceId, workId, sessionId }) => {
+        invalidateCfWorkTokenForWork(workspaceId, workId, sessionId ?? undefined);
+      },
+    },
+  );
   return createCloudflareManagedAgentsApp({
     workspaceId: ctx.var.tenant_id,
     sql: client,
     environmentWorkCipher: managedEnvironmentWorkCipherFor(ctx),
   }, {
     features: { preset: "none", environmentWork: true },
+    stores: { environmentWork: environmentWorkStore },
     clock: { now: () => new Date() },
     ids: {
       next: (namespace) =>
@@ -1279,11 +1391,7 @@ function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
       ),
       providePort(
         environmentWorkSessionCredentialIssuerPort,
-        new SealedEnvironmentWorkSessionCredentialIssuer({
-          crypto: new WebCryptoAesGcm(
-            platformRootSecret,
-            "managed.environment-work.session-token",
-          ),
+        new EnvironmentWorkSessionTokenIssuer({
           now: () => new Date(),
           apiBaseUrl: new URL(ctx.req.url).origin,
         }),
@@ -1307,7 +1415,7 @@ function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
 }
 
 function managedDeploymentsApplicationFor(ctx: AppCtx) {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const workspaceId = ctx.var.tenant_id;
   const sessions = managedSessionsCompositionFor(ctx).portsFor(workspaceId);
   return createCloudflareManagedAgentsApp({
@@ -1380,7 +1488,7 @@ function managedDreamCuratorFor(ctx: AppCtx) {
       });
 }
 function managedDreamsApplicationFor(ctx: AppCtx) {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const workspaceId = ctx.var.tenant_id;
   const memoryStoreSource = new SqlMemoryStoreSource(client);
   return createCloudflareManagedAgentsApp({
@@ -1456,7 +1564,7 @@ const managedModelsRoutes = buildManagedModelRoutes((context) => {
   const request = context.var as AppCtx["var"];
   return createCloudflareManagedAgentsApp({
     workspaceId: request.tenant_id,
-    sql: new CfD1SqlClient(request.tenantDb),
+    sql: resolveTenantSql(request),
   }, {
     features: { preset: "none", models: true },
     modules: () => [providePort(
@@ -1488,7 +1596,7 @@ function managedTunnelsApplicationFor(ctx: AppCtx) {
       tunnelCertificates: true,
       tunnels: true,
     },
-    sql: new CfD1SqlClient(ctx.var.tenantDb),
+    sql: resolveTenantSql(ctx.var),
     clock: { now: () => new Date() },
     ids: {
       next: (namespace) =>
@@ -1581,7 +1689,6 @@ function invokePackage(
   );
 }
 app.route("/v1/agents", managedAgentsRoutes);
-app.route("/v1/oma/agents", legacyAgentsRoutes);
 app.route("/v1/environments", managedEnvironmentsRoutes);
 app.route("/v1/environments", managedEnvironmentWorkRoutes);
 app.route("/v1/oma/environments", legacyEnvironmentsRoutes);
@@ -1622,7 +1729,7 @@ app.route("/openai", buildOpenAIAgentsProtocolApi(context => {
   });
   const sessions = createSessionsHandler({
     workspaceId, sessions: native.sessions, sessionEvents: native.sessionEvents,
-    history: new SessionRuntimeHistoryApplicationService({ workspaceId, source: new SqlSessionRuntimeHistorySource(new CfD1SqlClient(ctx.var.tenantDb)) }),
+    history: new SessionRuntimeHistoryApplicationService({ workspaceId, source: new SqlSessionRuntimeHistorySource(resolveTenantSql(ctx.var)) }),
     mapping: createManagedSessionMapping({ agents, environments, resources, secrets, runtime: createSandboxOptionalSessionMapping(environments) }),
     resources: { execute: artifacts },
   });
@@ -1646,37 +1753,30 @@ app.route("/v1/oma/sessions", buildCfManagedSandboxExecRoutes({
   },
   environmentType: async (c, environmentId) => {
     const ctx = c as unknown as AppCtx;
-    const environment = await managedSessionEnvironmentSource(new CfD1SqlClient(ctx.var.tenantDb))
+    const environment = await managedSessionEnvironmentSource(resolveTenantSql(ctx.var))
       .find({ workspaceId: ctx.var.tenant_id, environmentId });
     return environment === null ? null : environment.config.type;
   },
   fetcher: (c) => new CfManagedRuntimeFetcher((c as unknown as AppCtx).env),
 }));
 app.route("/v1/oma/sessions", managedRuntimeIngressRoutes);
-app.route("/v1/oma/sessions", managedSessionQueueRoutes);
 app.route("/v1/oma/sessions", legacySessionsRoutes);
 app.route("/v1/vaults", managedVaultsRoutes);
 app.route("/v1/vaults", managedCredentialsRoutes);
 app.route("/v1/user_profiles", managedUserProfilesRoutes);
-// OpenMA extension, mounted ahead of the legacy catch-all Vault router.
+// OpenMA cap_cli device-flow extension under /v1/oma/vaults (legacy Vault CRUD retired).
 app.route("/v1/oma/vaults", managedCapCliDeviceFlowRoutes);
-app.route("/v1/oma/vaults", legacyVaultsRoutes);
-app.route("/v1/oma/cap-cli/oauth", capCliOauthRoutes);
 app.route("/v1/memory_stores", managedMemoryStoresRoutes);
 app.route("/v1/memory_stores", managedMemoriesRoutes);
 app.route("/v1/memory_stores", managedMemoryVersionsRoutes);
-app.route("/v1/oma/memory_stores", legacyMemoryRoutes);
 app.route("/v1/skills", managedSkillsRoutes);
 app.route("/v1/skills", managedSkillVersionsRoutes);
 app.route("/v1/deployments", managedDeploymentsRoutes);
 app.route("/v1/deployment_runs", managedDeploymentRunsRoutes);
 app.route("/v1/dreams", managedDreamsRoutes);
-app.route("/v1/oma/dreams", dreamsRoutes);
 app.route("/v1/tunnels", managedTunnelsRoutes);
 app.route("/v1/models", managedModelsRoutes);
 app.route("/v1/files", managedFilesRoutes);
-app.route("/v1/oma/files", legacyFilesRoutes);
-app.route("/v1/oma/skills", legacySkillsRoutes);
 app.route("/v1/oma/models", buildOmaModelsHttpRoutes({
   fetch: (input, init) => fetch(input, init),
 }));
@@ -1687,6 +1787,7 @@ app.route("/v1/oma/stats", statsRoutes);
 // then validates that the requested server belongs to the same Session.
 app.route("/v1/oma/mcp-proxy", mcpProxyRoutes);
 app.route("/v1/oma/inference-proxy", inferenceProxyRoutes);
+app.route("/v1/oma/storage", sandboxStorageRoutes);
 
 // /v1/oma/* aliases — OMA-only namespaces re-mounted under an `oma/` prefix
 // so the public surface can grow into a clean two-tier API:
@@ -1704,7 +1805,6 @@ app.route("/v1/oma/tenants", tenantsRoutes);
 app.route("/v1/oma/evals", evalsRoutes);
 app.route("/v1/oma/cost_report", costReportRoutes);
 app.route("/v1/oma/integrations", integrationsRoutes);
-app.route("/v1/oma/runtimes", runtimesRoutes);
 app.route("/v1/oma/oauth/cli", managedMcpOAuthCliRoutes);
 app.route("/v1/oma/oauth", managedMcpOAuthRoutes);
 app.route("/v1/oma/model_cards", modelCardsRoutes);
@@ -1717,32 +1817,6 @@ app.route("/v1/oma/sandbox_images", buildSandboxImageRoutes({ list: () => worker
 // scoped to that exact prefix, and the proxy does its own session-ownership
 // check downstream. Re-mounting under /v1/oma/mcp-proxy would route through
 // the standard authMiddleware and break the ACP child's transport.
-// Daemon-facing routes — outside /v1/* so authMiddleware doesn't run.
-// Apply tenantDbMiddleware + servicesMiddleware so daemon endpoints (like
-// /agents/runtime/sessions/:sid/bundle) can use c.get("services").
-app.use("/agents/runtime/*", tenantDbMiddleware);
-app.use("/agents/runtime/*", servicesMiddleware);
-app.route("/agents/runtime", runtimeDaemonRoutes);
-
-// /agents/runtime/_attach — WebSocket upgrade for `oma bridge daemon`. We
-// validate the runtime bearer token here, then forward to the RuntimeRoom
-// DO with x-runtime-id / x-runtime-user headers it trusts.
-app.get("/agents/runtime/_attach", async (c) => {
-  if (c.req.header("Upgrade") !== "websocket") {
-    return c.text("WebSocket only", 400);
-  }
-  if (!c.env.RUNTIME_ROOM) return c.text("RUNTIME_ROOM binding missing", 503);
-  const auth = c.req.header("authorization") ?? "";
-  const ok = await authenticateRuntimeToken(c.env, auth);
-  if (!ok) return c.text("unauthorized", 401);
-  const stub = c.env.RUNTIME_ROOM.get(c.env.RUNTIME_ROOM.idFromName(ok.runtime_id));
-  const fwd = new Request(c.req.raw);
-  fwd.headers.set("x-attach-role", "daemon");
-  fwd.headers.set("x-runtime-id", ok.runtime_id);
-  fwd.headers.set("x-runtime-user", ok.user_id);
-  return stub.fetch(fwd);
-});
-
 // Internal endpoints (NOT auth-middleware'd; secured by header secret inside
 // the route file). Called only by the integrations gateway worker via service
 // binding.
@@ -1790,30 +1864,53 @@ export default {
       );
     }
   },
-  // Cloudflare Queue consumer for R2 Event Notifications on MEMORY_BUCKET.
-  // The runtime-agnostic dispatcher routes to the main consumer or the
-  // DLQ subscriber based on `batch.queue`. Handler bodies live in
-  // packages/queue/handlers/* (main) and lib/cf-queue-handlers.ts (DLQ
-  // notification + AE recording, which is CF-specific plumbing).
-  async queue(batch: MessageBatch<R2EventMessage>, env: Env, _ctx: ExecutionContext): Promise<void> {
+  // Cloudflare Queue consumer for R2 Event Notifications on MEMORY_BUCKET
+  // and session-execution wakeups (SESSION_WAKEUP_QUEUE, #589).
+  async queue(
+    batch: MessageBatch<R2EventMessage | SessionExecutionWakeupMessage>,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    if (
+      batch.queue.includes("session-wakeup")
+      || (batch.messages.length > 0 && batch.messages.every((m) => isSessionExecutionWakeupMessage(m.body)))
+    ) {
+      await dispatchCfSessionWakeupBatch(
+        batch as unknown as CfBatch<SessionExecutionWakeupMessage>,
+        env,
+      );
+      return;
+    }
     const q = buildCfMemoryQueue(env);
-    await dispatchCfMemoryQueueBatch(batch, q);
+    await dispatchCfMemoryQueueBatch(batch as MessageBatch<R2EventMessage>, q);
   },
 };
 
-// DO classes must be re-exported from the worker entry so wrangler can find
-// them by class_name in durable_objects.bindings + migrations.
-export { RuntimeRoom } from "./runtime-room";
+// RuntimeRoom DO retired in ADR 0019 (replaced by CMA Environment Work).
 
 /** True while `fence` still owns its running execution in tenant D1. Main
  * revalidates this before every fenced mutation requested by a SessionDO.
  * The shared check (design §0.0 rule 10), scoped to the calling Session. */
 async function cfExecutionFenceActive(
-  client: CfD1SqlClient,
+  client: SqlClient,
   scope: { tenantId: string; sessionId: string },
   fence: import("@open-managed-agents/session-runtime-contract/coordination").SessionExecutionFence,
+  env?: Pick<Env, "OMA_CF_SESSION_BACKEND">,
 ): Promise<boolean> {
   if (fence.workspaceId !== scope.tenantId || fence.sessionId !== scope.sessionId) return false;
+  if (env && parseCfSessionBackendMode(env.OMA_CF_SESSION_BACKEND) === "stateless") {
+    const row = await client
+      .prepare(
+        `SELECT 1 AS active FROM session_thread_projection
+         WHERE workspace_id = ? AND session_id = ?
+           AND claim_attempt_id = ? AND claim_generation = ?
+           AND (claim_expires_at_ms IS NULL OR claim_expires_at_ms > ?)
+         LIMIT 1`,
+      )
+      .bind(scope.tenantId, scope.sessionId, fence.attemptId, fence.generation, Date.now())
+      .first<{ active: number }>();
+    return row !== null;
+  }
   return isSessionExecutionFenceActive(createSqlSessionExecutionLeases(client), fence);
 }
 
@@ -2083,7 +2180,8 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
         sessionId: opts.sessionId,
         runtimeGeneration: opts.runtimeGeneration,
         executionFence: opts.executionFence,
-        isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence),
+        actor: { kind: "session", sessionId: opts.sessionId },
+        isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence, this.env),
       },
     );
   }
@@ -2103,15 +2201,24 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
   async issueSandboxToken(opts: SandboxTokenIssueRequest & { resultFormat: "typed" }): Promise<SandboxTokenIssueResult>;
   async issueSandboxToken(opts: SandboxTokenIssueRequest): Promise<string>;
   async issueSandboxToken(opts: SandboxTokenIssueRequest & { resultFormat?: "typed" }): Promise<string | SandboxTokenIssueResult> {
+    const egressCaCipher = this.env.PLATFORM_ROOT_SECRET
+      ? new WebCryptoAesGcm(this.env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE)
+      : undefined;
     if (opts.resultFormat === "typed") {
       return await issueCfSandboxTokenResult({
         store: cfSandboxTokenStore(this.env),
+        ...(egressCaCipher === undefined ? {} : { egressCaCipher }),
         legacySession: async (input) => {
           const services = await getCfServicesForTenant(this.env, input.tenantId);
           const session = await services.sessions.get({ tenantId: input.tenantId, sessionId: input.sessionId });
           return session === null ? null : { archivedAt: session.archived_at };
         },
-        legacyFenceActive: async (input) => isSessionExecutionFenceActive(createSqlSessionExecutionLeases(new CfD1SqlClient(await buildCfTenantDbProvider(this.env).resolve(input.tenantId))), input.attempt),
+        legacyFenceActive: async (input) => {
+          const sql = new CfD1SqlClient(await buildCfTenantDbProvider(this.env).resolve(input.tenantId));
+          return isToolRequestSandboxTokenRef(input.attempt)
+            ? isToolRequestSandboxFenceActive(sql, input.attempt)
+            : isSessionExecutionFenceActive(createSqlSessionExecutionLeases(sql), input.attempt);
+        },
         report: (error) => console.error("sandbox_token_authority_unavailable", error),
       }, opts);
     }
@@ -2120,6 +2227,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
     }
     return issueSandboxToken(cfSandboxTokenStore(this.env), opts.attempt, {
       scope: sandboxTokenScopeFor(sandboxHarnessPlacement(opts.harness)),
+      ...(egressCaCipher === undefined ? {} : { egressCaCipher }),
     });
   }
 
@@ -2160,7 +2268,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
       historyForWorkspace: (workspaceId) => new SessionRuntimeHistoryApplicationService({ workspaceId, source: new SqlSessionRuntimeHistorySource(client) }),
       filesForWorkspace: (workspaceId) => managedFilesApplicationFor({ workspaceId, tenantDb, blobs }),
       environmentType: async (candidate) => (await readManagedSessionMappingMetadata(candidate, secrets))?.environment.type ?? null,
-      isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence),
+      isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence, this.env),
       environmentId: (candidate) => `oai_env_${candidate.id}`,
     })({
       workspaceId: opts.tenantId,
@@ -2331,7 +2439,13 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
     // Re-check after buffering, immediately before injecting.
     const decision = await authorize();
     if (decision.type !== "accepted") return denied(decision);
-    const core = createCredentialEgressCore({ credentials: createManagedCredentialResolver(this.env, db), send: req => fetch(req), log: { warn: (fields, message) => logWarn(fields, message) } });
+    const { resolveCloudflareEgressNetworkingPolicy } = await import("./lib/egress-networking-policy");
+    const core = createCredentialEgressCore({
+      credentials: createManagedCredentialResolver(this.env, db),
+      networkingPolicy: (s) => resolveCloudflareEgressNetworkingPolicy(db, s),
+      send: req => fetch(req),
+      log: { info: (fields, message) => log(fields, message), warn: (fields, message) => logWarn(fields, message) },
+    });
     const egressScope = { workspaceId: scope.tenantId, sessionId: scope.sessionId, vaultIds: decision.scope.vaultIds };
     return action === "resolve"
       ? core.resolve(egressScope, request.url)
@@ -2350,7 +2464,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
    *
    * Pick rule: path-matched resource if the request URL has owner/repo
    * AND it matches a resource; otherwise the first declared resource's
-   * token. See `resolveGithubCredentials` for the trade-off rationale.
+   * token. See `resolveManagedGithubCredentials` for the routing rationale.
    */
   async lookupGithubCredential(opts: {
     tenantId: string;
@@ -2377,13 +2491,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
       async () => null,
     );
     const credential = canonicalSession === null
-      ? await resolveGithubCredentials(
-          await getCfServicesForTenant(this.env, opts.tenantId),
-          opts.tenantId,
-          opts.sessionId,
-          opts.hostname,
-          opts.pathname,
-        )
+      ? null
       : await resolveManagedGithubCredentials(
           { find: async () => canonicalSession },
           new SqlSessionResourceSecretSource(

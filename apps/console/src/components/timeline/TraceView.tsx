@@ -426,8 +426,8 @@ function TraceHeader({ p, facts, actions }: { p: TraceProjection; facts?: TraceF
       <dl role="region" aria-label="Trace summary" className="flex flex-wrap gap-x-6 gap-y-2 min-w-0 flex-1">
         {items.map((f) => (
           <div key={f.label} className="min-w-0">
-            <dt className="text-[11px] leading-4 text-fg-subtle">{f.label}</dt>
-            <dd className="text-xs leading-5 text-fg font-medium tabular-nums truncate max-w-[18rem]">{f.value}</dd>
+            <dt className="text-[var(--console-type-label)] leading-4 text-fg-subtle">{f.label}</dt>
+            <dd className="text-xs leading-5 text-fg font-medium tabular-nums truncate max-w-72">{f.value}</dd>
           </div>
         ))}
       </dl>
@@ -857,7 +857,7 @@ function Overview({
               )}
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1.5 text-[11px] text-fg-subtle min-w-0" data-testid="overview-status">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1.5 text-[var(--console-type-label)] text-fg-subtle min-w-0" data-testid="overview-status">
             {visible && (
               <span className="font-mono tabular-nums" data-testid="overview-window">
                 {fmtRange(visible, tickStep || 1000)} · {formatDuration(Math.max(0, visible.endTs - visible.startTs))} wall clock
@@ -874,10 +874,10 @@ function Overview({
             {range && (
               <span className="inline-flex items-center gap-1 rounded-full border border-info/50 bg-info-subtle/40 pl-2 text-info" data-testid="overview-range-chip">
                 <span className="font-mono tabular-nums">Range {fmtRange(range, range.endTs - range.startTs < 5_000 ? 100 : 1000)} · {formatDuration(range.endTs - range.startTs)}</span>
-                <Button variant="ghost" size="xs" className="h-5 px-1.5 text-[11px] text-info" onClick={() => zoomToWall(range)} title="Zoom to the brushed range">
+                <Button variant="ghost" size="xs" className="h-5 px-1.5 text-[var(--console-type-label)] text-info" onClick={() => zoomToWall(range)} title="Zoom to the brushed range">
                   Zoom
                 </Button>
-                <Button variant="ghost" size="xs" className="h-5 px-1.5 text-[11px] text-info" onClick={() => onRangeChange(null)} aria-label="Clear brushed range">
+                <Button variant="ghost" size="xs" className="h-5 px-1.5 text-[var(--console-type-label)] text-info" onClick={() => onRangeChange(null)} aria-label="Clear brushed range">
                   ×
                 </Button>
               </span>
@@ -909,7 +909,7 @@ function Legend({ p }: { p: TraceProjection }) {
     { label: "Unknown gap", className: "border border-dashed border-warning/70" },
   ];
   return (
-    <ul aria-label="Legend" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-fg-muted min-w-0">
+    <ul aria-label="Legend" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--console-type-label)] text-fg-muted min-w-0">
       {items.filter((it) => it.when !== false).map((it) => (
         <li key={it.label} className="inline-flex items-center gap-1.5">
           <span aria-hidden className={cn(swatch, it.className)} style={it.style} />
@@ -941,7 +941,7 @@ function FilterBar({
   hasCompaction: boolean;
 }) {
   const chip = (pressed: boolean) =>
-    `h-6 px-2 rounded-full text-[11px] font-normal ${pressed ? "border-info text-info bg-info-subtle/40" : "text-fg-muted"}`;
+    `h-6 px-2 rounded-full text-[var(--console-type-label)] font-normal ${pressed ? "border-info text-info bg-info-subtle/40" : "text-fg-muted"}`;
   const toggleKind = (k: StepFilterKind) => {
     const kinds = new Set(filter.kinds);
     if (kinds.has(k)) kinds.delete(k);
@@ -981,9 +981,9 @@ function FilterBar({
         onChange={(e) => setFilter({ ...filter, query: e.target.value })}
         className="h-7 w-full sm:w-56 text-xs md:text-xs"
       />
-      <span className="text-[11px] text-fg-subtle font-mono tabular-nums">{visible === total ? `${total} steps` : `${visible} of ${total} steps`}</span>
+      <span className="text-[var(--console-type-label)] text-fg-subtle font-mono tabular-nums">{visible === total ? `${total} steps` : `${visible} of ${total} steps`}</span>
       {hiddenLifecycle > 0 && (
-        <span className="text-[11px] text-fg-subtle" role="note" data-testid="hidden-lifecycle">
+        <span className="text-[var(--console-type-label)] text-fg-subtle" role="note" data-testid="hidden-lifecycle">
           {hiddenLifecycle} lifecycle marker{hiddenLifecycle === 1 ? "" : "s"} (status, threads, warnings) hidden by the kind filter
         </span>
       )}
@@ -1102,11 +1102,12 @@ function TraceTree({
           >
             <span className="w-5 shrink-0" />
             <StepDot s={s} />
-            <span className="truncate text-fg shrink-0 max-w-[60%]">{s.label}</span>
+            <span className="truncate text-fg shrink-0 max-w-3/5">{s.label}</span>
             {s.detail && <span className="truncate text-fg-subtle hidden sm:inline min-w-0">{s.detail}</span>}
             <span className="ml-auto flex items-center gap-1.5 shrink-0">
               {s.isError && <Badge tone="danger">Failed</Badge>}
               {s.pending && <Badge tone="warning">pending</Badge>}
+              {s.interrupted && <Badge tone="warning">turn interrupted</Badge>}
               {s.orphan && <Badge tone="muted">{s.compaction ? "unpaired" : "orphan"}</Badge>}
               {s.startTs === null && <Badge tone="muted">no time</Badge>}
               <span className="font-mono tabular-nums text-fg-subtle w-14 text-right" title={s.durationMs === null && !s.instant ? "duration unknown" : undefined}>
@@ -1321,7 +1322,7 @@ function GapRow({
 function Section({ title, children, testId }: { title: string; children: ReactNode; testId?: string }) {
   return (
     <section aria-label={title} className="flex flex-col gap-1 min-w-0" data-testid={testId}>
-      <h4 className="text-[11px] font-medium uppercase tracking-wide text-fg-subtle">{title}</h4>
+      <h4 className="text-[var(--console-type-label)] font-medium uppercase tracking-wide text-fg-subtle">{title}</h4>
       {children}
     </section>
   );
@@ -1380,6 +1381,7 @@ function Inspector({
           <span className="truncate">{s.label}</span>
           {s.isError && <Badge tone="danger">Failed</Badge>}
           {s.pending && <Badge tone="warning">pending</Badge>}
+          {s.interrupted && <Badge tone="warning">turn interrupted</Badge>}
           {s.orphan && <Badge tone="muted">{s.compaction ? "unpaired" : "orphan"}</Badge>}
           <span className="ml-auto pl-2 font-mono tabular-nums text-xs font-normal text-fg-subtle shrink-0">{stepDurationText(s)}</span>
         </>
@@ -1473,7 +1475,7 @@ function StepDetails({ s, turn }: { s: TraceStep; turn: TraceTurn }) {
       ? clockOrUnknown(s.endTs)
       : s.pending
         ? s.kind === "tool" ? "pending — no result recorded" : "pending — no end event recorded"
-        : "unknown";
+        : s.interrupted ? "turn interrupted — no result recorded" : "unknown";
   const timing: Array<[string, ReactNode]> = [
     ["Started", clockOrUnknown(s.startTs)],
     ["Ended", ended],
@@ -1520,7 +1522,7 @@ function StepDetails({ s, turn }: { s: TraceStep; turn: TraceTurn }) {
           <Section title={s.isError ? "Output (error)" : "Output"}>
             <Pre tone={s.isError ? "error" : undefined}>{s.output === "" ? "(empty)" : stringifyCapped(s.output)}</Pre>
           </Section>
-        ) : s.pending ? (
+        ) : s.pending || s.interrupted ? (
           <Section title="Output"><p className="text-xs text-fg-subtle">No result recorded for this call.</p></Section>
         ) : null
       )}
@@ -1660,7 +1662,7 @@ function GapDetails({ g, collapsed, onToggle }: { g: TraceGap; collapsed: boolea
           <Button variant="outline" size="xs" onClick={onToggle} className="self-start">
             {collapsed ? "Restore full wall-clock gap" : "Collapse gap in overview"}
           </Button>
-          <p className="text-[11px] text-fg-subtle">
+          <p className="text-[var(--console-type-label)] text-fg-subtle">
             Collapsing only shrinks this gap on the overview axis; the marker keeps its true duration.
           </p>
         </div>

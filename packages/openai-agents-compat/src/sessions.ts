@@ -23,9 +23,20 @@ export interface SessionSemanticDependencies {
 }
 const missing = (): never => { throw new OpenAIAgentsProtocolError(404, "Resource not found"); };
 const invalid = (message: string, param?: string): never => { throw new OpenAIAgentsProtocolError(400, message, param); };
-const page = <T extends {id: string | null}>(values: T[], query: OpenAIAgentsOperationRequest["query"], sort = false) => {
+const page = <T extends {id: string | null}>(
+  values: T[],
+  query: OpenAIAgentsOperationRequest["query"],
+  sort = false,
+  timestampsMs?: Map<string, number>,
+) => {
   const ordered = [...values];
-  if (sort) ordered.sort((a: any, b: any) => (a.created_at ?? a.opened_at) - (b.created_at ?? b.opened_at) || String(a.id).localeCompare(String(b.id)));
+  if (sort) {
+    const orderTimestamp = (item: any): number => {
+      const ms = item.id != null ? timestampsMs?.get(item.id) : undefined;
+      return ms !== undefined && Number.isFinite(ms) ? ms : Number(item.created_at ?? item.opened_at) * 1000;
+    };
+    ordered.sort((a: any, b: any) => orderTimestamp(a) - orderTimestamp(b) || String(a.id).localeCompare(String(b.id)));
+  }
   if (query.order !== "asc") ordered.reverse();
   const after = query.after == null ? -1 : ordered.findIndex(item => item.id === query.after);
   if (query.after != null && after < 0) invalid("Cursor does not belong to this collection", "after");
@@ -65,7 +76,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     if (found.orderedInitialEvents) {
       for (const entry of found.orderedInitialEvents) state = applyManagedEventsInPlace(state, [entry.event as ManagedProjectionEvent], { observedAt: base.created_at, session: base, executionId: entry.executionId, consumedByExecutionId: entry.consumedByExecutionId }).state;
     } else state = applyManagedEventsInPlace(state,initial,{observedAt:base.created_at,session:base}).state;
-    for (const entry of found.orderedEvents ?? []) state = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,session:base}).state;
+    for (const entry of found.orderedEvents ?? []) state = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,batchId:entry.position ? `${entry.position.revision}:${entry.position.index}` : undefined,session:base}).state;
     return {native,base,state,initial,found,session:projectedSession(base,state)};
   }
   async function* stream(sessionId: string, signal: AbortSignal, includeCreation: boolean, baseline: Awaited<ReturnType<typeof snapshot>>) {
@@ -83,7 +94,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
       const native = await nativeSession(sessionId);
       const base = await deps.mapping.sessionView(native);
       for (const entry of [...(found.orderedInitialEvents ?? []), ...(found.orderedEvents ?? [])]) {
-        const result = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,session:base});
+        const result = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,batchId:entry.position ? `${entry.position.revision}:${entry.position.index}` : undefined,session:base});
         state = result.state;
         for (const event of result.events) { if (signal.aborted) return; yield event as unknown as Record<string,unknown>; }
       }
@@ -114,7 +125,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     const stagedNow: DeferredSteer[] = [];
     const validatedCalls = new Set<string>();
     const prefix = key ? await sessionInputIdentityPrefix(deps.workspaceId, sessionId, key) : null;
-    const previouslyAccepted = Boolean(prefix && current.found.events.some(event => event.id.startsWith(prefix)));
+    const previouslyAccepted = Boolean(prefix && current.found.events.some(event => typeof event.id === "string" && event.id.startsWith(prefix)));
     let validatedState = current.state;
     const validationId = crypto.randomUUID();
     const parked = current.state.status === "requires_action" || current.state.requiredActions.length > 0;
@@ -215,12 +226,14 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
       const created = await deps.sessions.createSession(command);
       if (created.type === "rate_limited") throw new OpenAIAgentsProtocolError(429, created.message, undefined, created.reason === "daily_quota" ? "organization_usage_limit_exceeded" : "rate_limit_exceeded");
       if (created.type === "payment_required") throw new OpenAIAgentsProtocolError(429, created.message, undefined, "credit_balance_exhausted");
+      if (created.type === "admission_denied") throw new OpenAIAgentsProtocolError(created.status, created.message, undefined, created.code ?? (created.status === 429 ? "organization_usage_limit_exceeded" : "admission_denied"));
       if (created.type !== "created") return invalid(created.message);
       const current = await snapshot(created.session.id);
       return body.stream === true ? {stream:stream(created.session.id,request.signal,true,current)} : {body:current.session};
     }
     if (operation === "sessions.list") {
       const data: AgentSession[] = [];
+      const createdAtMs = new Map<string, number>();
       let cursor: string | undefined;
       const seen = new Set<string>();
       do {
@@ -229,7 +242,10 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
         for (const session of result.page.sessions) {
           try {
             const projected = (await snapshot(session.id)).session;
-            if (Object.entries(query).every(([key, value]) => !key.startsWith('metadata[') || projected.metadata?.[key.slice(9, -1)] === value)) data.push(projected);
+            if (Object.entries(query).every(([key, value]) => !key.startsWith('metadata[') || projected.metadata?.[key.slice(9, -1)] === value)) {
+              data.push(projected);
+              createdAtMs.set(projected.id, Date.parse(session.createdAt));
+            }
           }
           catch (error) {
             // Legacy histories without source order cannot truthfully expose
@@ -242,7 +258,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
         if (cursor && seen.has(cursor)) throw new Error("Native session list repeated its cursor");
         if (cursor) seen.add(cursor);
       } while (cursor);
-      return {body:page(data,query,true)};
+      return {body:page(data,query,true,createdAtMs)};
     }
     const sessionId = params.session_id!;
     if (operation === "sessions.delete") {
@@ -272,10 +288,10 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     const state = current.state, child = params.subagent_id;
     if (child && !Object.hasOwn(state.subagents,child)) return missing();
     if (operation === "sessions.subagents.retrieve") return {body:state.subagents[child!]};
-    if (operation === "sessions.subagents.list") return {body:page(state.subagentOrder.map(id=>state.subagents[id]!),query,true)};
+    if (operation === "sessions.subagents.list") return {body:page(state.subagentOrder.map(id=>state.subagents[id]!),query,true,new Map(Object.entries(state.indexes.subagentOpenedAtMs ?? {})))};
     if (params.turn_id && (!Object.hasOwn(state.turns,params.turn_id) || child != null && state.turns[params.turn_id]!.subagent_id !== child)) return missing();
     if (operation.endsWith(".turns.retrieve")) return {body:state.turns[params.turn_id!]};
-    if (operation.endsWith(".turns.list")) return {body:page(state.turnOrder.map(id=>state.turns[id]!).filter(turn=>!child || turn.subagent_id===child),query,true)};
+    if (operation.endsWith(".turns.list")) return {body:page(state.turnOrder.map(id=>state.turns[id]!).filter(turn=>!child || turn.subagent_id===child),query,true,new Map(Object.entries(state.indexes.turnCreatedAtMs ?? {})))};
     if (operation.endsWith(".items.list")) return {body:page(state.itemOrder.filter(id=>state.itemLanes[id]===(child??"root")).map(id=>state.items[id]!).filter(item=>!params.turn_id || item.turn_id===params.turn_id),query)};
     return missing();
   } };

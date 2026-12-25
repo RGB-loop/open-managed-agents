@@ -80,6 +80,7 @@ export function eventsToMessages(inputEvents: SessionEvent[]): ModelMessage[] {
   // event is written.
   let boundaryIdx = -1;
   let boundarySummary: ContentBlock[] | undefined;
+  let boundaryIsWindowReset = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.type === "agent.thread_context_compacted") {
@@ -92,6 +93,7 @@ export function eventsToMessages(inputEvents: SessionEvent[]): ModelMessage[] {
       if (hasContent) {
         boundaryIdx = i;
         boundarySummary = ce.summary;
+        boundaryIsWindowReset = ce.policy === "window_reset";
         break;
       }
     }
@@ -102,9 +104,19 @@ export function eventsToMessages(inputEvents: SessionEvent[]): ModelMessage[] {
     return buildMessages(events, 0, events.length, toolNameById);
   }
 
-  // Boundary exists. Build pre/post separately; pick CC-style tail from pre.
-  const preBoundary = buildMessages(events, 0, boundaryIdx, toolNameById);
   const postBoundary = buildMessages(events, boundaryIdx + 1, events.length, toolNameById);
+  if (boundaryIsWindowReset) {
+    // Fresh-window reset: start cleanly from the persisted window handoff
+    // without replaying a pre-boundary tail into the new window.
+    const resetMessage: ModelMessage = {
+      role: "user",
+      content: [{ type: "text", text: serializeWindowResetAsText(boundarySummary!) }],
+    };
+    return [resetMessage, ...postBoundary];
+  }
+
+  // Summary boundary exists. Build pre/post separately; pick CC-style tail from pre.
+  const preBoundary = buildMessages(events, 0, boundaryIdx, toolNameById);
   const tail = pickPreservedTail(preBoundary, {
     minTokens: TAIL_MIN_TOKENS,
     maxTokens: TAIL_MAX_TOKENS,
@@ -185,6 +197,7 @@ export async function eventsToMessagesAsync(
   // need to invoke async block builders downstream.
   let boundaryIdx = -1;
   let boundarySummary: ContentBlock[] | undefined;
+  let boundaryIsWindowReset = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.type === "agent.thread_context_compacted") {
@@ -197,6 +210,7 @@ export async function eventsToMessagesAsync(
       if (hasContent) {
         boundaryIdx = i;
         boundarySummary = ce.summary;
+        boundaryIsWindowReset = ce.policy === "window_reset";
         break;
       }
     }
@@ -206,8 +220,16 @@ export async function eventsToMessagesAsync(
     return buildMessagesAsync(events, 0, events.length, toolNameById, cachedResolve);
   }
 
-  const preBoundary = await buildMessagesAsync(events, 0, boundaryIdx, toolNameById, cachedResolve);
   const postBoundary = await buildMessagesAsync(events, boundaryIdx + 1, events.length, toolNameById, cachedResolve);
+  if (boundaryIsWindowReset) {
+    const resetMessage: ModelMessage = {
+      role: "user",
+      content: [{ type: "text", text: serializeWindowResetAsText(boundarySummary!) }],
+    };
+    return [resetMessage, ...postBoundary];
+  }
+
+  const preBoundary = await buildMessagesAsync(events, 0, boundaryIdx, toolNameById, cachedResolve);
   const tail = pickPreservedTail(preBoundary, {
     minTokens: TAIL_MIN_TOKENS,
     maxTokens: TAIL_MAX_TOKENS,
@@ -237,6 +259,17 @@ function buildMessages(
   const messages: ModelMessage[] = [];
   let pendingAssistantContent: Exclude<AssistantModelMessage["content"], string> = [];
   let pendingToolContent: ToolModelMessage["content"] = [];
+  const canonicalResultIds = new Set<string>();
+  for (let i = fromIdx; i < toIdx; i++) {
+    const candidate = events[i];
+    if (!candidate || !isRuntimeHistoryEventVisible(candidate)) continue;
+    if (candidate.type === "agent.tool_result") {
+      canonicalResultIds.add((candidate as AgentToolResultEvent).tool_use_id);
+    } else if (candidate.type === "agent.mcp_tool_result") {
+      canonicalResultIds.add((candidate as AgentMcpToolResultEvent).mcp_tool_use_id);
+    }
+  }
+  const emittedResultIds = new Set<string>();
 
   const flushAssistant = () => {
     if (pendingAssistantContent.length > 0) {
@@ -325,7 +358,6 @@ function buildMessages(
       case "agent.tool_result":
       case "agent.mcp_tool_result":
       case "user.tool_result": {
-        flushAssistant();
         const e = event as {
           content?: string | ContentBlock[];
           is_error?: boolean;
@@ -334,6 +366,13 @@ function buildMessages(
         const toolCallId = event.type === "agent.mcp_tool_result"
           ? (event as AgentMcpToolResultEvent).mcp_tool_use_id
           : (event as AgentToolResultEvent).tool_use_id;
+        // When both worker-published `user.tool_result` and materialized
+        // canonical `agent.tool_result` exist in the log, emit only the
+        // canonical result and never duplicate a `toolCallId`.
+        if (event.type === "user.tool_result" && canonicalResultIds.has(toolCallId)) break;
+        if (emittedResultIds.has(toolCallId)) break;
+        emittedResultIds.add(toolCallId);
+        flushAssistant();
         const toolName = toolNameById.get(toolCallId) ?? "unknown";
         const contentOutput = wireContentToToolOutput(e.content ?? "");
         const output = (e.is_error || e.isError)
@@ -371,6 +410,17 @@ async function buildMessagesAsync(
   const messages: ModelMessage[] = [];
   let pendingAssistantContent: Exclude<AssistantModelMessage["content"], string> = [];
   let pendingToolContent: ToolModelMessage["content"] = [];
+  const canonicalResultIds = new Set<string>();
+  for (let i = fromIdx; i < toIdx; i++) {
+    const candidate = events[i];
+    if (!candidate || !isRuntimeHistoryEventVisible(candidate)) continue;
+    if (candidate.type === "agent.tool_result") {
+      canonicalResultIds.add((candidate as AgentToolResultEvent).tool_use_id);
+    } else if (candidate.type === "agent.mcp_tool_result") {
+      canonicalResultIds.add((candidate as AgentMcpToolResultEvent).mcp_tool_use_id);
+    }
+  }
+  const emittedResultIds = new Set<string>();
 
   const flushAssistant = () => {
     if (pendingAssistantContent.length > 0) {
@@ -451,7 +501,6 @@ async function buildMessagesAsync(
       case "agent.tool_result":
       case "agent.mcp_tool_result":
       case "user.tool_result": {
-        flushAssistant();
         const e = event as {
           content?: string | ContentBlock[];
           is_error?: boolean;
@@ -460,6 +509,13 @@ async function buildMessagesAsync(
         const toolCallId = event.type === "agent.mcp_tool_result"
           ? (event as AgentMcpToolResultEvent).mcp_tool_use_id
           : (event as AgentToolResultEvent).tool_use_id;
+        // When both worker-published `user.tool_result` and materialized
+        // canonical `agent.tool_result` exist in the log, emit only the
+        // canonical result and never duplicate a `toolCallId`.
+        if (event.type === "user.tool_result" && canonicalResultIds.has(toolCallId)) break;
+        if (emittedResultIds.has(toolCallId)) break;
+        emittedResultIds.add(toolCallId);
+        flushAssistant();
         const toolName = toolNameById.get(toolCallId) ?? "unknown";
         const contentOutput = wireContentToToolOutput(e.content ?? "");
         const output = (e.is_error || e.isError)
@@ -529,5 +585,16 @@ function serializeSummaryAsText(summary: ContentBlock[]): string {
     else if (block.type === "document") parts.push(block.title ? `[document: ${block.title}]` : "[document]");
   }
   parts.push("</conversation-summary>");
+  return parts.join("\n");
+}
+
+function serializeWindowResetAsText(summary: ContentBlock[]): string {
+  const parts: string[] = ["<window-reset>"];
+  for (const block of summary) {
+    if (block.type === "text") parts.push(block.text);
+    else if (block.type === "image") parts.push("[image elided]");
+    else if (block.type === "document") parts.push(block.title ? `[document: ${block.title}]` : "[document]");
+  }
+  parts.push("</window-reset>");
   return parts.join("\n");
 }

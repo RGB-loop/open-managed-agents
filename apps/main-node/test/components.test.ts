@@ -57,11 +57,13 @@ describe("nodeDefaults", () => {
     expect(components.realtime.replicaSync).toBeNull();
     expect(components.blobs.memory.description).toMatch(/^localfs /);
     expect(components.blobs.files.description).toMatch(/^localfs /);
-    expect(typeof components.sandbox).toBe("function");
+    expect(components.sessionSandboxAdapter?.adapter.name).toBe("local-subprocess");
+    expect(components).not.toHaveProperty("sandbox");
+    expect(components).not.toHaveProperty("sessionSandboxProvider");
     await components.database.stop?.();
   });
 
-  it("composes the Bridge factory and persistent Session provider from one configuration", async () => {
+  it("composes the Bridge Sandbox SDK v2 Session adapter from one configuration", async () => {
     const config = testConfig({
       OPENMA_TEST_SANDBOX_PROVIDER: undefined, SANDBOX_PROVIDER: "cloudflare-bridge",
       CLOUDFLARE_SANDBOX_BRIDGE_URL: "https://bridge.example.test",
@@ -70,16 +72,137 @@ describe("nodeDefaults", () => {
     });
     const components = await nodeDefaults(config);
     try {
-      expect(components.sessionSandboxProvider?.name).toBe("cloudflare-sandbox-bridge");
+      expect(components.sessionSandboxAdapter?.adapter.name).toBe("cloudflare-sandbox-bridge");
       // A fixed-image Bridge must reject an incompatible Environment before
       // remote allocation. Do not silently substitute its deployment image.
-      await expect(components.sandbox({
-        sessionId: "session", workdir: "/workspace",
-        image: { alias: "other", reference: "other-image" },
-      }, {})).rejects.toThrow("fixed deployment image");
-      const provider = components.sessionSandboxProvider!.provider;
-      const attached = await provider.resume({ provider: "cloudflare-sandbox-bridge", runtimeId: "existing" }, { sessionId: "session", workdir: "/workspace" }, {});
-      expect(attached.runtimeHandle()).toEqual({ provider: "cloudflare-sandbox-bridge", runtimeId: "existing" });
+      expect(() => components.sessionSandboxAdapter?.image({ alias: "other", reference: "other-image" }))
+        .toThrow("fixed deployment image");
+      expect(components.sessionSandboxAdapter?.image(undefined)).toBe("registry.example/runtime@sha256:fixed");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.attach).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.checkpoint).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.pause).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.resume).toBe("function");
+      expect(components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+    } finally { await components.database.stop?.(); }
+  });
+
+  it("composes groundbox, sprites, litebox, boxlite, and boxrun through Sandbox SDK v2 Session adapters", async () => {
+    const groundbox = await nodeDefaults(testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "groundbox",
+      GROUNDBOX_API_KEY: "gbx_test",
+    }));
+    try {
+      expect(groundbox.sessionSandboxAdapter?.adapter.name).toBe("groundbox");
+      expect(groundbox.sessionSandboxAdapter?.image(undefined)).toBe("groundbox-default");
+      expect(typeof groundbox.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
+    } finally { await groundbox.database.stop?.(); }
+
+    const sprites = await nodeDefaults(testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "sprites",
+      SPRITES_TOKEN: "spr_test",
+    }));
+    try {
+      expect(sprites.sessionSandboxAdapter?.adapter.name).toBe("sprites");
+      expect(sprites.sessionSandboxAdapter?.image(undefined)).toBe("sprites:preinstalled");
+      expect(() => sprites.sessionSandboxAdapter?.image({ alias: "custom", reference: "custom:1" }))
+        .toThrow(/sprites/i);
+      expect(sprites.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+    } finally { await sprites.database.stop?.(); }
+
+    for (const provider of ["litebox", "boxlite"] as const) {
+      const litebox = await nodeDefaults(testConfig({
+        OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+        SANDBOX_PROVIDER: provider,
+      }));
+      try {
+        expect(litebox.sessionSandboxAdapter?.adapter.name).toBe("litebox");
+        expect(litebox.sessionSandboxAdapter?.image(undefined)).toBe("node:22-bookworm");
+        expect(litebox.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+      } finally { await litebox.database.stop?.(); }
+    }
+
+    const boxrun = await nodeDefaults(testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "boxrun",
+      BOXRUN_URL: "http://127.0.0.1:8080/v1/default",
+    }));
+    try {
+      expect(boxrun.sessionSandboxAdapter?.adapter.name).toBe("boxrun");
+      expect(boxrun.sessionSandboxAdapter?.image(undefined)).toBe("node:22-slim");
+      expect(boxrun.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+    } finally { await boxrun.database.stop?.(); }
+  });
+
+  it("composes the mabox Sandbox SDK v2 Session adapter", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "mabox",
+      MABOX_ENDPOINT: "http://127.0.0.1:8080",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(components.sessionSandboxAdapter?.adapter.name).toBe("mabox");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.acquire).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.attach).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.pause).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.checkpoint).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.resume).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.list).toBe("function");
+    } finally { await components.database.stop?.(); }
+  });
+
+  it("composes SandboxPlease through its Sandbox SDK v2 Session adapter", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "sandboxplease",
+      SANDBOXPLEASE_API_KEY: "test-key",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(components.sessionSandboxAdapter?.adapter.name).toBe("sandboxplease");
+      expect(components.sessionSandboxAdapter?.image(undefined)).toBe("sandboxplease/base");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
+    } finally { await components.database.stop?.(); }
+  });
+
+  it("composes boxd through its Sandbox SDK v2 Session adapter", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "boxd",
+      BOXD_API_KEY: "test-key",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      const session = components.sessionSandboxAdapter;
+      expect(session?.adapter.name).toBe("boxd");
+      expect(session?.adapter.lifecycle.handle).toBe("changes");
+      expect(session?.adapter.lifecycle.maxLifetimeMs).toBeNull();
+      for (const method of ["acquire", "attach", "keepAlive", "checkpoint", "pause", "resume", "release", "discard", "list"] as const) {
+        expect(typeof session?.adapter.lifecycle[method]).toBe("function");
+      }
+      // No environment snapshots: the core builds no environment cache.
+      expect(session?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+      expect(session?.adapter.lifecycle.deleteEnvironmentSnapshot).toBeUndefined();
+      // No native storage or egress: createSandboxPorts composes the defaults.
+      expect(session?.adapter.native).toBeUndefined();
+      expect(session?.image(undefined)).toBe("boxd-default");
+      expect(session?.image({ alias: "py", reference: "my-snapshot" })).toBe("my-snapshot");
+    } finally { await components.database.stop?.(); }
+  });
+
+  it("composes boxd with BOXD_SNAPSHOT as the default image", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "boxd",
+      BOXD_API_KEY: "test-key",
+      BOXD_SNAPSHOT: "team-base",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(components.sessionSandboxAdapter?.image(undefined)).toBe("team-base");
     } finally { await components.database.stop?.(); }
   });
 
@@ -106,7 +229,17 @@ describe("createNodeControlPlane(components)", () => {
     const cp = await boot(await nodeDefaults(testConfig()));
     const health = await cp.fetch(new Request("http://localhost/health"));
     expect(health.status).toBe(200);
-    expect(await health.json()).toMatchObject({ status: "ok", backends: { hub: "in-process" } });
+    expect(await health.json()).toMatchObject({
+      status: "ok",
+      backends: { hub: "in-process", session_wakeup_queue: "in-memory" },
+    });
+  });
+
+  it("fails closed when SESSION_WAKEUP_QUEUE=external has no injected sessionWakeupQueue component", async () => {
+    const components = await nodeDefaults(testConfig({ SESSION_WAKEUP_QUEUE: "external" }));
+    await expect(createNodeControlPlane(components)).rejects.toThrow(
+      /SESSION_WAKEUP_QUEUE=external requires components\.sessionWakeupQueue/,
+    );
   });
 
   it("uses a caller-supplied store for a resource instead of the SQL one", async () => {
@@ -226,17 +359,13 @@ describe("createNodeControlPlane(components)", () => {
     }));
     expect(official.status).toBe(404);
 
-    // The remaining legacy /v1/oma/vaults routes keep their behaviour.
+    // Legacy /v1/oma/vaults CRUD routes are retired; only the device-flow extension remains mounted.
     const legacy = await cp.fetch(new Request("http://localhost/v1/oma/vaults", {
       method: "POST", headers: v1, body: JSON.stringify({ name: "legacy vault" }),
     }));
-    expect(legacy.status, await legacy.clone().text()).toBe(201);
-    const legacyVault = await legacy.json() as { id: string };
+    expect(legacy.status).toBe(404);
     const legacyList = await cp.fetch(new Request("http://localhost/v1/oma/vaults", { headers: v1 }));
-    expect(legacyList.status).toBe(200);
-    expect(JSON.stringify(await legacyList.json())).toContain(legacyVault.id);
-    const legacyGet = await cp.fetch(new Request(`http://localhost/v1/oma/vaults/${legacyVault.id}`, { headers: v1 }));
-    expect(legacyGet.status).toBe(200);
+    expect(legacyList.status).toBe(404);
   });
 
   it("authenticates through the caller-supplied auth component", async () => {

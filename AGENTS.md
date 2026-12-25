@@ -16,6 +16,12 @@ Validation must stay proportional. Small, localized changes require only targete
 
 Concrete gate for a storage-backend adapter change, such as adding PostgreSQL or MySQL support: run real PostgreSQL and MySQL targeted authority tests, plus one already-working representative official harness full call chain per affected backend. That is sufficient. Do not block backend work on rerunning all twelve official harness lifecycle rows, and do not require a Cartesian product of every storage backend with every harness. Reuse existing unchanged harness evidence. If the harness protocol or harness adapter itself changes, run regressions for the affected harnesses only.
 
+## Sandbox provider primitive merge gates
+
+Adding or registering a sandbox provider in `apps/main-node/src/sandbox-provider.ts` is governed by the **Harness primitive completeness** gate in [CONTRIBUTING.md](CONTRIBUTING.md#harness-primitive-completeness-mandatory-merge-gate) and enforced by `scripts/check-sandbox-provider-primitives.mjs` (part of `pnpm run test:architecture`).
+
+**Sandbox SDK v2 (`./v2` `SandboxAdapterPort`) is the sole provider interface.** Legacy v1 `sandboxFactory` and `sandboxProvider` (`SandboxProviderPort`) exports are retired and rejected by the gate — Node composes every provider directly through `sessionSandboxAdapter`. Do not merge a partial sandbox adapter that only implements `SandboxPort` shell/file calls while leaving ACP harnesses or Environment Work broken. Every registered provider must export a Sandbox SDK v2 `./v2` `SandboxAdapterPort` wired in `apps/main-node/src/components.ts` whose runtime implements `FullHarnessSandboxPort` (`SandboxPort & SandboxRuntimePort & SandboxDuplexProcessPort & SandboxManagedProcessPort`; `startManagedProcess` can delegate in one line to `startManagedProcessViaDuplex` from `@open-managed-agents/sandbox-port-kit`), degrade unsupported platform capabilities explicitly inside v2 (`{ kind: "self" }`, omitting optional `snapshotEnvironment`, port-kit fallbacks), register a profile in `packages/managed-runtime-host/src/provider-conformance.ts`, and pass a real live verification run against the provider service.
+
 ## Core Concepts
 
 Open Managed Agents is built around a **meta-harness** architecture with four key abstractions:
@@ -286,6 +292,8 @@ Sessions communicate through a typed event log. Events fall into four categories
 | `agent.mcp_tool_use` | Agent calls an MCP server tool |
 | `agent.mcp_tool_result` | Result from an MCP tool |
 
+All tool-result shapes, error/exception classifications (`ToolFailureError`, unexpected throws, `deny`, `dispatched_unknown`, fence loss, interrupted placeholders, duplicate settles), and `HarnessRuntime.broadcast` writebacks are locked by one shared contract across Cloudflare and Node; see [docs/tool-result-contract.md](docs/tool-result-contract.md) (#412 / #413).
+
 **Session events** (lifecycle signals):
 
 | Event | Description |
@@ -374,12 +382,17 @@ Environments define the sandbox where tools execute:
 {
   "networking": {
     "type": "limited",
-    "allowed_hosts": ["api.github.com", "registry.npmjs.org"],
+    "allowed_hosts": ["api.github.com", "*.npmjs.org"],
     "allow_mcp_servers": true,
     "allow_package_managers": true
   }
 }
 ```
+
+- `allowed_hosts` accepts bare hostnames (`example.com` — exact match only, case-insensitive, trailing dot normalized) or leading wildcards (`*.example.com` — subdomains only, excluding apex). Schemes, ports, paths, IPs, and invalid wildcards are rejected with `400 invalid_request_error` on create/update.
+- `allow_mcp_servers` defaults to `false`. Under `limited` networking with `allow_mcp_servers: false`, Session create/update returns `400 invalid_request_error` if the agent (or a predefined subagent) declares an MCP server whose host is not matched by `allowed_hosts`.
+- `allow_package_managers` defaults to `false`. Under `limited` networking with any non-empty `packages` list, `allow_package_managers` must be `true` or create/update returns `400 invalid_request_error`.
+- Under `limited` networking, `allowed_hosts` also constrains `web_fetch` and `web_search`; tool-level `allowed_domains` / `blocked_domains` can only narrow within `allowed_hosts` (otherwise Session create/update returns `400 invalid_request_error`). Legacy stored records remain readable/listable without breaking deserialization.
 
 ### Environment Status
 
@@ -470,6 +483,17 @@ Notifications → Cloudflare Queue → Consumer in `apps/main`. REST API writes
 update the audit row inline (strong-consistent); agent FUSE writes audit
 asynchronously (typically <30s). Local dev (`wrangler dev`) does not fire
 R2 events — REST writes still audit, agent FUSE writes don't.
+
+**Sandbox credentials & sync semantics:** E2B sandboxes never receive R2 or S3
+temporary credentials (`RCLONE_S3_*`, `AWS_*`). When
+`OMA_STORAGE_GATEWAY_ENDPOINT` is configured on Cloudflare `SANDBOX_ADAPTER=e2b`,
+`rclone-oma` authenticates against `/v1/oma/storage` using only the per-attempt
+`oma_sbx_` token (with server-side `read_only` enforcement, `401` after the
+attempt ends, and VFS drain at `checkpoint`, `turn_end`, and `before_stop`);
+otherwise Cloudflare E2B uses control-plane copy sync over Worker R2 bindings
+and Node uses control-plane `file_sync` with zero storage credentials inside
+the sandbox. If a sandbox is killed mid-turn, local Memory Store edits made
+since the last sync or VFS drain are lost.
 
 **Versioning + rollback:** Every mutation creates an immutable
 `memory_versions` row with the content snapshot inline (capped at 100KB).
@@ -605,9 +629,9 @@ Attach skills to an agent:
 ```
 
 When a session starts, skills are:
-1. Resolved from KV storage
-2. Mounted as files in the sandbox (`/home/user/.skills/`)
-3. Injected into the system prompt as additional context
+1. Resolved from storage
+2. Mounted as files in the sandbox under `/oma/skills/<id>/<version>/` (outside the task workspace; ACP harnesses also register them into their native discovery directories such as `$CLAUDE_CONFIG_DIR/skills/` and `$HOME/.agents/skills/`)
+3. Referenced in the platform guidance / harness system prompt channel
 
 ---
 
@@ -741,12 +765,13 @@ When investigating platform or agent issues, follow this loop. **Do not skip ste
 
 ---
 
-## Releasing `@openma/cli` and `@openma/sdk`
+## Releasing Public `@openma/*` Packages
 
-We use [changesets](https://github.com/changesets/changesets) for the two
-public npm packages. Internal `@open-managed-agents/*` packages never publish.
+We use [changesets](https://github.com/changesets/changesets) for the four
+public npm packages (`@openma/cli`, `@openma/core`, `@openma/sdk`, and
+`@openma/server`). Internal `@open-managed-agents/*` packages never publish.
 
-**Per PR (only if you touched `packages/cli` or `packages/sdk`):**
+**Per PR (only if you touched `packages/cli`, `packages/core`, `packages/sdk`, or `packages/server`):**
 
 ```bash
 pnpm changeset
@@ -759,8 +784,9 @@ along with your code change. PRs that only touch console / workers / docs /
 internal packages don't need a changeset.
 
 CI job `release-check` runs in parallel with `verify` and does not install
-dependencies. It fails when shipped `packages/cli` or `packages/sdk` files
-(`src/`, `README.md`, runtime dependencies) change without a changeset, and
+dependencies. It fails when shipped `packages/cli`, `packages/core`,
+`packages/sdk`, or `packages/server` files (`src/`, `README.md`, runtime
+dependencies) change without a changeset, and
 when a minor or major changeset or version bump lacks the `release:minor` or
 `release:major` label. Patch bumps need no label. `pnpm changeset --empty`
 opts out. A version-bump PR must also have a CHANGELOG entry covering every

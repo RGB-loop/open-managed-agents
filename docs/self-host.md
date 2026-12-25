@@ -127,10 +127,18 @@ Wipe + restart for a clean slate.
   Provider SDKs are optional peers of the adapter packages
   (`autoInstallPeers: false`), so neither a plain `pnpm install` nor the Docker
   image installs one. Name them in `SANDBOX_PROVIDERS` and rebuild —
-  `e2b`, `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox` —
-  or use `boxrun`, which is an HTTP client and needs none. Before this startup
-  check existed the server booted anyway and every session turn failed three
-  times with `E2B sandbox provider failed to load 'e2b' SDK` and ended in
+  `e2b`, `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox`, `@boxd-sh/sdk` —
+  or use `boxrun`, which is an HTTP client and needs none. The image installs
+  production dependencies only, so it contains exactly the SDKs you name: older
+  images also carried `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox` and
+  `@groundbox/sdk` as a side effect of installing development dependencies, and
+  a `litebox` deployment that relied on that must now set
+  `SANDBOX_PROVIDERS=@boxlite-ai/boxlite`. Other optional peers are named the
+  same way: OpenTelemetry tracing (`OTEL_EXPORTER_OTLP_ENDPOINT`) needs
+  `@opentelemetry/sdk-node`, `@opentelemetry/exporter-trace-otlp-http` and
+  `@opentelemetry/resources`, and without them the tracer is a no-op. Before
+  this startup check existed the server booted anyway and every session turn
+  failed three times with `E2B sandbox provider failed to load 'e2b' SDK` and ended in
   `retries_exhausted`, which reads as "the agent never answers".
 
 ## Postgres backend
@@ -562,33 +570,15 @@ The same demo works on the Postgres compose unchanged.
 | Mode | Use when | Configuration |
 |---|---|---|
 | `DaytonaSandbox` | Production / untrusted code with managed VMs | `SANDBOX_PROVIDER=daytona`, `DAYTONA_API_KEY=...`, optional `DAYTONA_API_URL` (self-hosted) and `SANDBOX_IMAGE=node:22-slim`. Vault CA uploaded into the box on first exec; memory mount via `MEMORY_S3_*` env vars (s3fs installed by the adapter). |
-| `LiteBoxSandbox` | Local hardware isolation without docker | `SANDBOX_PROVIDER=litebox`, optional `LITEBOX_MEMORY_MIB`, `LITEBOX_CPUS`, `SANDBOX_IMAGE`. BoxLite ships its own Firecracker runtime (no daemon). Memory mounts work via host bind-mount; vault CA copied into VM on first exec. |
+| `LiteBoxSandbox` | Local hardware isolation without docker | `SANDBOX_PROVIDER=litebox`, `SANDBOX_PROVIDERS=@boxlite-ai/boxlite` in the Docker image (see [Common failure modes](#common-failure-modes)), optional `LITEBOX_MEMORY_MIB`, `LITEBOX_CPUS`, `SANDBOX_IMAGE`. BoxLite ships its own Firecracker runtime (no daemon). Memory mounts work via host bind-mount; vault CA copied into VM on first exec. |
 | `E2BSandbox` | Official E2B SDK adapter | `SANDBOX_PROVIDER=e2b`, `E2B_API_KEY=...`, optional `SANDBOX_IMAGE` (template id). Compatible/self-hosted services use `E2B_API_URL` plus `E2B_SANDBOX_URL`, or `E2B_DOMAIN` when they expose the standard wildcard domain. `E2B_CREATE_METADATA` (a JSON object of string values) is passed as the standard `metadata` field of every sandbox creation, which E2B-compatible services can use for per-deployment options such as selecting a container image. Sandboxes are created with a 30-minute initial lifetime (`E2B_SANDBOX_TIMEOUT_MS`, positive integer, milliseconds); while a turn runs the server renews it as described in [Sandbox loss and recovery](#sandbox-loss-and-recovery). Memory uses `MEMORY_S3_*` (same s3fs setup as Daytona). Outbound vault CA upload requires a template that allows `sudo` writes to `/etc/ssl/`. |
+| `GroundboxSandbox` | Groundbox Linux VM per session, using the official TypeScript SDK | `SANDBOX_PROVIDER=groundbox`, `GROUNDBOX_API_KEY=...` (`pnpm setup:groundbox` signs in and writes both to `.env`), optional `GROUNDBOX_API_URL`, `GROUNDBOX_TEMPLATE` (else `SANDBOX_IMAGE`, a Docker image), `GROUNDBOX_CPUS`, `GROUNDBOX_MEMORY_GB` and `GROUNDBOX_TIMEOUT_MINUTES` (default 30; on expiry the sandbox pauses with memory kept). Implements the runtime Port (lease, pause/resume, memory snapshots) and live stdio. Memory Stores are file-synced. See [Groundbox](../apps/docs/src/content/docs/self-host/sandbox/groundbox.mdx). |
 | `OpenSandbox` | Self-hosted or remote OpenSandbox server, using the official TypeScript SDK | `SANDBOX_PROVIDER=opensandbox`, `OPENSANDBOX_DOMAIN=localhost:8080`, optional `OPENSANDBOX_API_KEY` and `OPENSANDBOX_PROTOCOL=https`. `SANDBOX_IMAGE=node:22-slim` by default. See [OpenSandbox configuration](../packages/sandbox-adapter-opensandbox/README.md) for resource limits, lifetime, endpoint routing, SDK installation, and harness image requirements. |
 | `BoxRunSandbox` | Remote BoxLite REST endpoint (no KVM on the OMA host) | `SANDBOX_PROVIDER=boxrun`, `BOXRUN_URL=http://host:8100/v1/default`, optional `BOXRUN_TOKEN`. No mount primitive — bake a custom image with s3fs preinstalled if you need `/mnt/memory`. |
 | `CloudflareSandbox` | If you happen to deploy on CF Workers + Containers | Use the regular `apps/agent` worker, not main-node. |
+| `BoxdSandbox` | One isolated boxd machine (a full Ubuntu VM) per sandbox, using the official TypeScript SDK | `SANDBOX_PROVIDER=boxd`, `BOXD_API_KEY=...`, optional `BOXD_ORG`, `BOXD_REGION`, `BOXD_SNAPSHOT` and `BOXD_VCPU`. Needs `FILES_S3_*` for Session outputs. See [boxd configuration](../packages/sandbox-adapter-boxd/README.md). |
 
-Attached Runtime sandbox placement supports the same two BoxLite modes. Leave
-`SANDBOX_PROVIDER` unset (or set it to `litebox`) for an embedded local VM. To
-use a cloud or remote BoxLite service, set `SANDBOX_PROVIDER=boxrun` and point
-`BOXLITE_URL` at the REST API, for example
-`BOXLITE_URL=https://api.example.com/v1/acme BOXLITE_API_KEY=…`. The existing
-`BOXRUN_URL`/`BOXRUN_TOKEN` names remain accepted; a `/v1/<prefix>` URL is
-normalized to the current BoxLite SDK's `url` plus `pathPrefix` arguments.
-
-Attached Runtime BoxLite also accepts an explicit operator proxy. Set
-`SANDBOX_PROXY_URL` to use one proxy for HTTP and HTTPS, or set
-`SANDBOX_HTTP_PROXY` and `SANDBOX_HTTPS_PROXY` separately; optionally set
-`SANDBOX_NO_PROXY`. The daemon copies only these explicit values into the
-guest command environment (both upper- and lower-case spellings), and the
-configured proxy wins over per-process ACP values. Point this at a proxy that
-owns Vault lookup or upstream authentication. The proxy variables are
-advisory inside a VM, so this supplies credential routing without claiming
-network isolation. The attached Runtime path does not yet mint the ordinary
-Session-scoped OMA Vault relay pass from the Runtime token; use the explicit
-proxy configuration until that binding is added.
-
-Every provider installs an Environment's `packages` when a sandbox starts: pip into `/workspace/.venv` (with `uv`, installed from pip when the image lacks it; the venv is created with `--system-site-packages`, so packages installed into the image's system Python stay importable), npm into `/workspace/.npm-global`, cargo into `/workspace/.cargo`, go into `/workspace/.go`, apt system-wide. Those directories are put on `PATH` for the agent's commands. A container that already ran the same list, or whose restored `/workspace` carries it, skips the install; a failed install fails the session with the installer's output. Set `SANDBOX_PIP_INDEX_URL` to install pip packages from a mirror when the sandbox network reaches one faster than pypi.org.
+Every provider installs an Environment's `packages` when a sandbox starts: pip into `/oma/packages/.venv` (with `uv`, installed from pip when the image lacks it; the venv is created with `--system-site-packages`, so packages installed into the image's system Python stay importable), npm into `/oma/packages/.npm-global`, cargo into `/oma/packages/.cargo`, go into `/oma/packages/.go`, apt system-wide. Those directories are put on `PATH` for the agent's commands and kept outside the task workspace tree so custom image `WORKDIR`s stay clean. A container that already ran the same list, or whose restored checkpoint carries `/oma/packages`, skips the install; a failed install fails the session with the installer's output. Set `SANDBOX_PIP_INDEX_URL` to install pip packages from a mirror when the sandbox network reaches one faster than pypi.org.
 
 ### Pre-built images per Environment (`SANDBOX_IMAGES`)
 
@@ -606,12 +596,12 @@ SANDBOX_IMAGES='{
 }'
 ```
 
-- **Aliases** are lowercase (`[a-z0-9][a-z0-9._-]*`, up to 63 characters). `reference` is required and is whatever the provider takes as an image: an OCI image for Daytona, LiteBox and BoxRun, or a template id for E2B. `label` (defaults to the alias) and `description` are optional and shown in the Console. Invalid JSON, an empty `reference` or an unknown key stops the server at startup.
+- **Aliases** are lowercase (`[a-z0-9][a-z0-9._-]*`, up to 63 characters). `reference` is required and is whatever the provider takes as an image: an OCI image for Daytona, LiteBox and BoxRun, a template id for E2B, or a snapshot name for boxd. `label` (defaults to the alias) and `description` are optional and shown in the Console. Invalid JSON, an empty `reference` or an unknown key stops the server at startup.
 - **Users choose an alias, never a reference.** An Environment carries the choice as an OpenMA extension next to the CMA fields: `POST /v1/environments` with `{"name": "...", "config": {...}, "_oma": {"sandbox_image": "analytics"}}`. An alias that is not in the catalog is rejected with `400 invalid_request_error`. On update, `"_oma": {"sandbox_image": null}` goes back to the default image, and leaving `_oma` out keeps the current choice. Responses include `_oma` only when an image is selected, so requests and responses without it look exactly like plain CMA. Self-hosted Environments cannot select an image.
 - **`GET /v1/oma/sandbox_images`** lists `alias`, `label` and `description` for the Console's Environment forms. It never returns `reference`, because image references often expose internal registry hosts and users never need them. When the catalog is empty, the Console hides the selector.
-- **At session start** the alias is looked up again. If the operator has since removed it from `SANDBOX_IMAGES`, the session fails with an error naming the alias and the Environment. It never falls back to `SANDBOX_IMAGE`. The resolved image is passed to the sandbox factory as `ctx.image = { alias, reference }`, along with `ctx.environmentId` and `ctx.workspaceId`. The e2b, daytona, litebox and boxrun adapters use it in place of `SANDBOX_IMAGE`. Sprites (a fixed runtime) and the test-only local subprocess reject a selected image instead of ignoring it. A custom factory passed to `nodeDefaults(config, { sandbox })` receives the same `ctx.image` and can map it to its provider's create options.
+- **At session start** the alias is looked up again. If the operator has since removed it from `SANDBOX_IMAGES`, the session fails with an error naming the alias and the Environment. It never falls back to `SANDBOX_IMAGE`. The resolved image is passed to the sandbox factory as `ctx.image = { alias, reference }`, along with `ctx.environmentId` and `ctx.workspaceId`. The e2b, daytona, litebox and boxrun adapters use it in place of `SANDBOX_IMAGE`, and the boxd adapter in place of `BOXD_SNAPSHOT`. Sprites (a fixed runtime) and the test-only local subprocess reject a selected image instead of ignoring it. A custom factory passed to `nodeDefaults(config, { sandbox })` receives the same `ctx.image` and can map it to its provider's create options.
 
-Recommended setup: bake the heavy, slow-to-install parts (the language runtime, analysis libraries installed into the system Python, `uv`, the ACP agent CLI) into an image. Publish it under an alias, and keep each Environment's `packages` for the few extras on top. Because of `--system-site-packages`, pip packages listed on the Environment install into `/workspace/.venv` without hiding the image's own packages, and a requirement the image already satisfies is normally not installed again. A sandbox whose `/workspace` was restored from a checkpoint reuses its existing venv only if it was set up on the same image: with a catalog image selected, the install markers include the alias, so changing an Environment's image (to another catalog image or back to the default) rebuilds its warm sandbox and, on a restored workspace, removes `/workspace/.venv` and reinstalls the listed pip packages. Packages a user installed into that venv by hand during a session are not kept across such a switch; the venv is platform-managed once a catalog image is in play. Environments that only ever used the default image keep the previous markers, which hash only the package lists, and their venv is never removed.
+Recommended setup: bake the heavy, slow-to-install parts (the language runtime, analysis libraries installed into the system Python, `uv`, the ACP agent CLI) into an image. Publish it under an alias, and keep each Environment's `packages` for the few extras on top. Because of `--system-site-packages`, pip packages listed on the Environment install into `/oma/packages/.venv` without hiding the image's own packages, and a requirement the image already satisfies is normally not installed again. A sandbox whose workspace and `/oma/packages` were restored from a checkpoint reuses its existing venv only if it was set up on the same image: with a catalog image selected, the install markers include the alias, so changing an Environment's image (to another catalog image or back to the default) rebuilds its warm sandbox and, on a restored sandbox, removes `/oma/packages/.venv` and reinstalls the listed pip packages. Packages a user installed into that venv by hand during a session are not kept across such a switch; the venv is platform-managed once a catalog image is in play. Environments that only ever used the default image keep the previous markers, which hash only the package lists, and their venv is never removed.
 
 ### Environment cache
 
@@ -636,6 +626,7 @@ Vault credentials of type `environment_variable` are set in the sandbox of every
 | `BoxRun` | ✓ | ✓ | ✓ | ✗ (HTTP API has no mount primitive — use a custom image with s3fs preinstalled) | ✗ (same — no host-bind primitive) | ✓ (env + CA file) | ⚠ (best-effort tar via exec) |
 | `OpenSandbox` | ✓ | ✓ | ✓ | ✗ | ✗ (generic managed runtime can collect outputs) | ✓ (env + CA file) | ✗ |
 | `CloudflareSandbox` | ✓ | ✓ | ✓ | ✓ (R2 + FUSE) | ✓ | ✓ (interceptHttps + outboundHandlers) | ✓ (squashfs to R2 backup bucket) |
+| `boxd` | ✓ | ✓ | ✓ | ✗ (file sync) | ✗ (shared outputs through `FILES_S3_*`) | ✓ (env + CA file) | ✗ |
 
 Read-only memory mounts: Daytona and E2B enforce read-only on their mounted view. LiteBox honors the `readOnly` flag on its volume mount. CloudflareSandbox does not enforce ro at the FS layer — the harness's write tool checks `assertWritable` and refuses writes regardless of provider.
 
@@ -885,16 +876,151 @@ binding, same shared INTEGRATIONS_DB.
 want to reconcile their own metering. Self-host deployments leave the
 guard secret unset and the endpoint returns 503.
 
+## White-box usage pricing, workspace quotas, and custom admission hooks
+
+Open Managed Agents keeps real model list pricing (`list_cost_pico`,
+`budget.max_list_cost`, `stop_reason: { type: "budget_reached" }`, and cost
+attribution) in OSS and exposes a white-box, configurable usage → spend →
+admission path with **no wallet or customer charging** baked into OSS.
+
+### Default behavior
+
+When `OMA_WORKSPACE_QUOTA` is unset, Session creation defaults to **admit-all**
+with zero extra database reads.
+
+### 1. Virtual-unit pricing (`OMA_VIRTUAL_UNIT_PRICES`)
+
+Alongside per-model token prices configured on Model Cards, operators can
+configure deterministic integer-picodollar (`1e-12` USD, zero float drift)
+unit prices for runtime resources or arbitrary custom virtual units via
+`OMA_VIRTUAL_UNIT_PRICES` (both Node and Cloudflare):
+
+```bash
+OMA_VIRTUAL_UNIT_PRICES='{
+  "version": 1,
+  "currency": "USD",
+  "units": {
+    "sandbox_active_seconds": { "usd_per_units": "0.003", "unit_quantity": 60 },
+    "browser_active_seconds": { "usd_per_units": "0.01", "unit_quantity": 60 },
+    "tool_invocations": { "usd_per_units": "0.005", "unit_quantity": 100 }
+  }
+}'
+```
+
+Each rule accepts:
+
+- `usd_per_units`: non-negative decimal USD string (up to 12 fractional digits).
+- `unit_quantity` (optional, default `1`): positive integer denominator.
+- `rounding` (optional, default `"half_up"`): `"floor"`, `"half_up"`, or `"ceil"`.
+
+### 2. Optional workspace budget / quota (`OMA_WORKSPACE_QUOTA`)
+
+To enforce per-workspace spend caps (combined model list cost + virtual-unit
+cost in picodollars) and/or raw virtual-unit count caps before persisting new
+Sessions, set `OMA_WORKSPACE_QUOTA` (supported identically on SQLite,
+PostgreSQL, MySQL, and Cloudflare D1):
+
+```bash
+OMA_WORKSPACE_QUOTA='{
+  "window": { "type": "calendar_month_utc" },
+  "apply_to_local_runtime": false,
+  "default_limits": {
+    "max_total_spend_usd": "25.00",
+    "max_virtual_units": {
+      "sandbox_active_seconds": 36000,
+      "sessions_created": 500
+    }
+  },
+  "workspaces": {
+    "ws_vip": { "max_total_spend_usd": "200.00" },
+    "ws_exempt": null
+  },
+  "deny_response": {
+    "status": 429,
+    "error_type": "workspace_quota_exceeded",
+    "code": "monthly_budget_cap",
+    "message": "Workspace monthly usage quota exceeded",
+    "extra": { "docs_url": "https://example.com/quotas" }
+  }
+}'
+```
+
+- **Windows**: `"total"`, `"calendar_day_utc"`, `"calendar_month_utc"`, or
+  `{ "type": "rolling_seconds", "seconds": 3600 }`.
+- **Caps**: `max_total_spend_usd` / `max_total_spend_pico`,
+  `max_model_list_cost_usd` / `max_model_list_cost_pico`,
+  `max_virtual_units_spend_usd` / `max_virtual_units_spend_pico`, and
+  `max_virtual_units` (independent unit-count limits).
+- **Custom deny response**: configure `status` (`400`–`599`, default `429`),
+  `error_type`, `code`, `message`, `extra` top-level JSON fields, or a full
+  `body` JSON object override.
+- **Usage source error mode**: set `OMA_WORKSPACE_QUOTA_ON_ERROR=fail_closed`
+  to return `503` if usage reads fail (default: `fail_open`).
+- By default, `SqlWorkspaceUsageSource` aggregates exact `list_cost_pico` and
+  session counters from `managed_sessions` plus resource counters from
+  `usage_events`.
+
+### 3. Programmatic admission hooks (hosted billing / external policy)
+
+Customer charging, wallets, and bespoke org policies stay outside OSS and plug
+in via the generic `SessionCreateAdmissionPort` and `WorkspaceUsageSourcePort`
+hooks without modifying core packages. External projects can install
+`@openma/core` + `@openma/server` directly (see
+[Assemble your own control plane](./assemble-control-plane.md)):
+
+```ts
+import type {
+  SessionCreateAdmissionPort,
+  WorkspaceUsageSourcePort,
+} from "@openma/core";
+import {
+  createNodeControlPlane,
+  loadNodeConfig,
+  nodeDefaults,
+} from "@openma/server";
+
+const customAdmission: SessionCreateAdmissionPort = {
+  async admit(input) {
+    const verdict = await myPolicyService.checkCreate(input);
+    if (!verdict.allowed) {
+      return {
+        type: "admission_denied",
+        status: verdict.httpStatus,
+        code: verdict.code,
+        message: verdict.message,
+        body: verdict.jsonBody,
+      };
+    }
+    return { type: "admitted" };
+  },
+};
+
+const config = loadNodeConfig(process.env);
+const controlPlane = await createNodeControlPlane(
+  await nodeDefaults(config, {
+    // Optional: supply custom virtual-unit counters (e.g. Redis / ClickHouse)
+    workspaceUsageSource: myUsageSource as WorkspaceUsageSourcePort,
+    // Optional: plug in hosted policy/charging via the generic admission hook
+    sessionCreateAdmission: customAdmission,
+  }),
+);
+```
+
+On Cloudflare, `cfSessionCreateAdmission(env, kv, sandboxCredentials, options)`
+accepts `{ sql, workspaceUsageSource, workspaceQuota, virtualUnitPricing, customAdmission }`
+while preserving existing `RL_SESSIONS_TENANT`, `SESSION_DAILY_CAP_PER_TENANT`,
+`USAGE_METER`, and `SandboxCredentialAdmission` (`admit` and `admitVaultUpdate`).
+
 ## Local provider chaos lab
 
 The repository includes an opt-in local cluster runner for exercising a real
-Daytona, LiteBox, or BoxRun adapter without sending model traffic to a paid
+Daytona, Groundbox, LiteBox, or BoxRun adapter without sending model traffic to a paid
 provider. The runner starts three pieces in one disposable lab:
 
 ```
 local Anthropic Messages fixture ──┐
                                   ├── OpenMA main-node (temporary SQLite + event log)
-configured SandboxPort provider ──┘       └── Daytona | LiteBox | BoxRun
+configured SandboxPort provider ──┘       └── Daytona | Groundbox | LiteBox | BoxRun
 ```
 
 The fixture is the only mocked external dependency. Sandbox calls are real,
@@ -916,6 +1042,10 @@ OMA_CHAOS_PROVIDER=litebox pnpm test:e2e:provider-chaos
 
 # Daytona (the adapter creates a real VM; the key is never printed).
 OMA_CHAOS_PROVIDER=daytona DAYTONA_API_KEY="$DAYTONA_API_KEY" \
+  pnpm test:e2e:provider-chaos
+
+# Groundbox (the adapter creates a real VM; the key is never printed).
+OMA_CHAOS_PROVIDER=groundbox GROUNDBOX_API_KEY="$GROUNDBOX_API_KEY" \
   pnpm test:e2e:provider-chaos
 
 # BoxRun/boxlite serve (the endpoint must already be running).

@@ -17,6 +17,11 @@ const PROVIDER_LANES = [
     command: ["pnpm", "--filter", "@open-managed-agents/managed-runtime-blaxel", "test:certification"],
   },
   {
+    provider: "boxd",
+    credentialRequirements: [{ anyOf: ["BOXD_API_KEY"] }],
+    command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-boxd", "test:certification"],
+  },
+  {
     provider: "boxlite",
     credentialRequirements: [],
     command: ["pnpm", "--filter", "@open-managed-agents/managed-runtime-boxlite", "test:certification"],
@@ -73,6 +78,16 @@ const PROVIDER_LANES = [
     provider: "e2b",
     credentialRequirements: [{ anyOf: ["OMA_E2B_E2E_API_KEY", "E2B_API_KEY"] }],
     command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-e2b", "test:certification"],
+  },
+  {
+    provider: "groundbox",
+    credentialRequirements: [{ anyOf: ["GROUNDBOX_API_KEY"] }],
+    command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-groundbox", "test:certification"],
+  },
+  {
+    provider: "sandboxplease",
+    credentialRequirements: [{ anyOf: ["SANDBOXPLEASE_API_KEY"] }],
+    command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-sandboxplease", "test:certification"],
   },
   {
     provider: "modal",

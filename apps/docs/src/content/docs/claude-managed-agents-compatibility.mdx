@@ -60,15 +60,16 @@ HTTP call does not need the header.
 | Event | Direction |
 |---|---|
 | `user.message` | User turn (text or file blocks). Mid-run: **steers into the current turn** at the next model/tool boundary (not a next-turn outbox). |
-| `user.interrupt` | Interrupt a running turn, optionally scoped to `session_thread_id`. After interrupt, a following `user.message` starts a **new** turn. |
+| `user.interrupt` | Interrupt a running turn, optionally scoped to `session_thread_id`. After interrupt, a following `user.message` starts a **new** turn. On Node, ordinary messages still queued behind a running managed tool when it is interrupted are processed in the next turn. |
 | `user.tool_confirmation` | `allow`/`deny` a permission-gated tool call |
 | `user.custom_tool_result` | Result for a custom tool that paused the session |
 | `user.tool_result` | Result for a client-side tool call |
 | `user.define_outcome` | Outcome rubric for evaluation (`max_iterations` ≤ 20) |
 | `system.message` | System-injected text blocks |
 
-There is **no** separate `POST .../pending/:id/steer` extension. Ordinary mid-run
-`user.message` **is** steer. The DO-local `pending_events` table has been
+There is **no** separate `POST .../pending/:id/steer` or `DELETE .../pending/:id`
+extension. Ordinary mid-run `user.message` **is** steer, and stopping an active
+turn uses `user.interrupt`. The DO-local `pending_events` table has been
 retired: queued mid-turn inputs live as unstamped rows in the append-only
 `events` log (`processed_at` null until consumed). See
 [`docs/implementation/cma-steer-coherent-turn.md`](https://github.com/openma-ai/open-managed-agents/blob/main/docs/implementation/cma-steer-coherent-turn.md).
@@ -174,11 +175,19 @@ narrates it.
   binding is the GKE dispatch Port's `warmPool` field
   (`packages/environment-dispatch-gke`).
 - **`fork` — planned.** There is no session/sandbox fork surface.
-- **General egress allowlist proxy — planned** (tracked in
+- **Sandbox-layer general egress allowlist proxy — in progress** (tracked in
+  [#295](https://github.com/openma-ai/open-managed-agents/issues/295) /
   [#297](https://github.com/openma-ai/open-managed-agents/issues/297)).
-  `Environment.config.networking` `type: "limited"` with `allowed_hosts` is
-  enforced **only inside the `web_fetch` tool**. `bash`/`curl`, `web_search`,
-  and MCP calls are not restricted by it.
+  `Environment.config.networking` `type: "limited"` (`allowed_hosts` exact bare
+  hostnames & `*.example.com` subdomains-only, `allow_mcp_servers`,
+  `allow_package_managers`) and tool-level `web_fetch` / `web_search`
+  `allowed_domains` / `blocked_domains` are validated on create/update and
+  enforced across `web_fetch`, `web_search`, and MCP tool registration on both
+  Node and Cloudflare paths. Universal sandbox-layer `bash`/`curl` egress
+  filtering across every driver is tracked separately in #295. Existing stored
+  legacy environments and agents remain readable/listable and keep non-config /
+  non-tool updates working; malformed legacy host entries fail closed at
+  runtime without throwing.
 - **Credential egress is enforced on one driver.** Only
   `managed-runtime-cloudflare` declares enforced live HTTPS interception.
   Every other driver reports `unsupported` unless the operator injects a
@@ -195,10 +204,6 @@ narrates it.
 - **Beta flags are not required.** Hosted CMA rejects a request that lacks
   the documented `anthropic-beta` value; OpenMA accepts it with or without
   the header.
-- **Session list filters.** `metadata_key` / `metadata_value` query params are
-  rejected with a 400 — list filters cover `agent_id`, `agent_version`,
-  `created_at` bounds, `deployment_id`, `memory_store_id`, `statuses[]`,
-  `order`, and `include_archived`.
 - **Exhausted mid-turn retain.** On `retries_exhausted`, OpenMA retains
   unprocessed mid-turn inputs instead of flushing them (see steer doc above).
 - **OpenAI adapter limits.** The `/openai/v1` adapter supports sandbox-free
@@ -221,6 +226,7 @@ narrates it.
 
 ## Go deeper
 
+<LinkCard title="Egress & credentials" href="/concepts/egress-and-credentials/" description="CredentialEgressPort tiers, placeholder substitution, sandbox tokens, and environment.networking status." />
 <LinkCard title="API Endpoints" href="/reference/api/" description="Endpoint-by-endpoint REST reference, including session budgets and settle-only rules." />
 <LinkCard title="Managed Runtime Host" href="/self-host/managed-runtime-host/" description="Worker activation strategies, the two driver lanes, and the credential path." />
 <LinkCard title="CLI & SDK" href="/build/cli-sdk/" description="Point Anthropic SDKs at OpenMA; optional @openma/sdk for extensions." />

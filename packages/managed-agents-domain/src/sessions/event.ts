@@ -61,6 +61,17 @@ export type ToolResultContentBlock =
   | DocumentContentBlock
   | SearchResultContentBlock;
 
+export interface CompactionCoverageProvenance {
+  sessionThreadId: string;
+  fromRevision: number;
+  fromIndex: number;
+  throughRevision: number;
+  throughIndex: number;
+  throughEventId: string;
+  snapshotRevision: number;
+  snapshotIndex: number;
+}
+
 export type OutcomeRubric =
   | { type: "text"; content: string }
   | { type: "file"; fileId: string };
@@ -215,6 +226,21 @@ export interface SpanModelUsageView {
   speed?: "standard" | "fast" | null;
 }
 
+export interface AuxModelCallEventView {
+  id: string;
+  type: "aux.model_call";
+  modelId: string;
+  modelRole?: "aux" | "main";
+  task: string;
+  parentToolUseId?: string;
+  durationMs: number;
+  tokens: { input: number; output: number; cacheRead?: number };
+  status: "ok" | "failed";
+  error?: string;
+  processedAt: string;
+  sessionThreadId?: string | null;
+}
+
 export type HistorySessionEvent =
   | {
       id: string;
@@ -255,6 +281,16 @@ export type HistorySessionEvent =
       id: string;
       type: "agent.thread_context_compacted";
       processedAt: string;
+      sessionThreadId?: string | null;
+      summary?: UserMessageContentBlock[];
+      originalMessageCount?: number;
+      compactedMessageCount?: number;
+      preTokens?: number;
+      trigger?: "auto" | "manual";
+      policy?: "summary" | "window_reset";
+      windowIndex?: number;
+      replacedRange?: { startSeq: number; endSeq: number };
+      coverage?: CompactionCoverageProvenance;
     }
   | {
       id: string;
@@ -393,6 +429,7 @@ export type HistorySessionEvent =
       result: string;
       usage: SpanModelUsageView;
     }
+  | AuxModelCallEventView
   | { id: string; type: "session.deleted"; processedAt: string }
   | {
       id: string;
@@ -413,15 +450,13 @@ export type SessionEventDeltaType = "agent.message" | "agent.thinking";
 
 /**
  * OMA extension (live stream only, never persisted in history): lifecycle of
- * one server-queued user.message. `cancelled` = removed from the queue before
- * it ran (explicit remove or edit); `steered` = absorbed into the running
- * turn. Serialized as `system.user_message_cancelled` /
- * `system.user_message_steered`; openma-common decodes them into OpenMA
- * `turn.cancelled` / `turn.steered`.
+ * one server-queued user.message absorbed into the running turn (`steered`).
+ * Serialized as `system.user_message_steered`; openma-common decodes it into
+ * OpenMA `turn.steered`.
  */
 export interface OmaQueueLifecycleStreamEvent {
   type: "oma.queue_lifecycle";
-  kind: "cancelled" | "steered";
+  kind: "steered";
   eventId: string;
   sessionThreadId?: string;
   occurredAt: string;

@@ -1,4 +1,5 @@
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
+import { isEnvironmentWorkTokenShaped } from "@open-managed-agents/domain/environment-work";
 import { sameNativeWorkProcess, type NativeWorkProcess, type NativeWorkIO, type NativeWorkCheckpoint } from "./runtime/cf-native-work-process";
 import { nativeWorkLaunchAuthority, nativeWorkProcessIsCurrent } from "./runtime/cf-native-work-authority";
 // OMA Sandbox Durable Object for @cloudflare/sandbox 1.x.
@@ -32,7 +33,17 @@ import {
   EGRESS_SANDBOX_CONTROL_HEADERS,
   egressRequestHeaders,
 } from "@open-managed-agents/managed-credential-resolver";
+import {
+  createSandboxEgressAuditEvent,
+  evaluateSandboxEgressHost,
+  matchesAllowedHost,
+} from "@open-managed-agents/domain/networking";
 import { carriesVaultPlaceholder } from "@open-managed-agents/sandbox-gateway/vault-substitution";
+import {
+  emitCloudflareEgressAudit,
+  evaluateCloudflareOutboundNetworking,
+  type OutboundNetworkingPolicy,
+} from "./runtime/cf-outbound-networking";
 import {
   DirectoryBackup,
   type DirectoryBackupRecord,
@@ -64,6 +75,8 @@ interface BackupContext {
   tenantId: string;
   environmentId: string;
   sessionId: string;
+  /** Resolved workspace root for directory backup (defaults to `/workspace`). */
+  workdir?: string;
 }
 
 interface BillingContext {
@@ -96,6 +109,8 @@ export interface OutboundContextParams {
   required?: boolean;
   /** Exact trusted API origin for the Work capability (scheme + host + port). */
   controlPlaneOrigin?: string;
+  /** Compiled Environment networking policy enforced before Vault/passthrough (#295). */
+  networking?: OutboundNetworkingPolicy;
 }
 
 /** What main checks the binding by; null with no token bound (between turns). */
@@ -133,6 +148,12 @@ export const handleCredentialEgressRequest = async (
   const bound = boundToken(params, e);
   if (required && bound === null) {
     return new Response("credential egress denied: no sandbox token bound", { status: 403 });
+  }
+  // Enforce Environment networking policy BEFORE any Vault lookup, placeholder
+  // inspection, or passthrough fetch (policy first, Vault second — #295).
+  const { blockedResponse } = evaluateCloudflareOutboundNetworking(params, request);
+  if (blockedResponse !== null) {
+    return blockedResponse;
   }
   // Materialize body — Workers needs a known-length body to set
   // Content-Length on the outbound request.
@@ -249,6 +270,26 @@ function isAllowedWorkCapabilityPath(
     && (parts[1] === "skills" || parts[1] === "memory_stores");
 }
 
+const SANDBOX_TOOL_WORKER_ACTIONS = new Set(["claim", "heartbeat", "complete"]);
+
+/** Strict 6-segment check for in-sandbox `oma_tw_v1.` tool-worker egress. */
+export function isAllowedToolWorkerPath(pathname: string, sessionId: string | undefined): boolean {
+  if (typeof sessionId !== "string" || sessionId.length === 0) return false;
+  if (pathname.includes("//")) return false;
+  const trimmed = pathname.startsWith("/") ? pathname.slice(1) : pathname;
+  const segments = trimmed.split("/");
+  if (segments.length !== 6) return false;
+  if (segments[0] !== "v1" || segments[1] !== "oma" || segments[2] !== "sessions") return false;
+  if (segments[4] !== "tool-requests" || !SANDBOX_TOOL_WORKER_ACTIONS.has(segments[5]!)) return false;
+  const sessionSegment = segments[3]!;
+  if (/%2f|%5c/iu.test(sessionSegment)) return false;
+  try {
+    return decodeURIComponent(sessionSegment) === sessionId;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Explicit Layer-A exception for the current Work capability. The catch-all
  * Vault handler strips sandbox Authorization, so managed Work traffic needs a
@@ -269,22 +310,37 @@ export const handleOpenmaControlPlaneRequest = async (
   } catch {
     return new Response("control-plane egress denied: invalid binding", { status: 403 });
   }
+
   const url = new URL(request.url);
   const authorization = request.headers.get("authorization") ?? "";
   // The sandbox token as Bearer / Basic; the sealed Work token (ADR 0005)
   // only on a Work runtime's binding. The main API checks the credential,
   // its Session and its scope on every request.
   const sandboxToken = authorization.startsWith("Bearer oma_sbx_") || authorization.startsWith("Basic ");
-  const workToken = typeof params.workId === "string" && params.workId.length > 0 && authorization.startsWith("Bearer sk-ant-req-v1.");
-  if (url.origin === expectedOrigin && workToken && /^\/v1\/oma\/(?:mcp-proxy|inference-proxy)\//u.test(url.pathname)) {
-    return new Response("sandbox gateway requires a sandbox token", { status: 401 });
-  }
-  if (
-    url.origin !== expectedOrigin
-    || !(sandboxToken || workToken)
-    || !isAllowedWorkCapabilityPath(url.pathname, params)
-  ) {
-    return new Response("control-plane egress denied", { status: 403 });
+  const workToken = typeof params.workId === "string"
+    && params.workId.length > 0
+    && authorization.startsWith("Bearer ")
+    && isEnvironmentWorkTokenShaped(authorization.slice("Bearer ".length));
+  const toolWorkerToken = /^Bearer\s+oma_tw_v1\./iu.test(authorization);
+  if (toolWorkerToken) {
+    if (
+      request.method !== "POST"
+      || url.origin !== expectedOrigin
+      || !isAllowedToolWorkerPath(url.pathname, params.sessionId)
+    ) {
+      return new Response("control-plane egress denied", { status: 403 });
+    }
+  } else {
+    if (url.origin === expectedOrigin && workToken && /^\/v1\/oma\/(?:mcp-proxy|inference-proxy)\//u.test(url.pathname)) {
+      return new Response("sandbox gateway requires a sandbox token", { status: 401 });
+    }
+    if (
+      url.origin !== expectedOrigin
+      || !(sandboxToken || workToken)
+      || !isAllowedWorkCapabilityPath(url.pathname, params)
+    ) {
+      return new Response("control-plane egress denied", { status: 403 });
+    }
   }
 
   const headers = new Headers(request.headers);
@@ -402,6 +458,19 @@ export const githubAuthHandler = async (
   // Vault credentials never cross to the native handler. Repository-resource
   // credentials retain their existing adapter; Vault traffic uses the relay.
   if (!cred) return handleCredentialEgressRequest(request, env, ctx);
+
+  // An attached github_repository credential matched: allow as platform_channel
+  // under limited networking (or the already-matching policy rule) and audit.
+  const baseDecision = evaluateSandboxEgressHost(params.networking, url.hostname);
+  const githubDecision = baseDecision.decision === "allow"
+    ? baseDecision
+    : { decision: "allow" as const, host: baseDecision.host, rule: "platform_channel" as const };
+  emitCloudflareEgressAudit(createSandboxEgressAuditEvent(githubDecision, {
+    sessionId: params.sessionId ?? "unknown",
+    ...(params.tenantId !== undefined ? { workspaceId: params.tenantId } : {}),
+    protocol: url.protocol.replace(/:$/u, ""),
+    method: request.method,
+  }));
 
   const outHeaders = new Headers(request.headers);
   for (const h of HOP_BY_HOP_OR_CF_HEADERS) outHeaders.delete(h);
@@ -668,8 +737,8 @@ export class OmaOutbound extends WorkerEntrypoint<Env, StoredRules> {
     const hostname = url.hostname.replace(/\.+$/, "");
     const blocked = new Response("Origin is disallowed", { status: 520 });
 
-    if (rules.deniedHosts?.some((p) => matches(p, hostname))) return blocked;
-    if (rules.allowedHosts && !rules.allowedHosts.some((p) => matches(p, hostname))) {
+    if (rules.deniedHosts?.some((p) => matchesAllowedHost(hostname, p))) return blocked;
+    if (rules.allowedHosts && !rules.allowedHosts.some((p) => matchesAllowedHost(hostname, p))) {
       return blocked;
     }
 
@@ -1495,10 +1564,10 @@ timeout 10 sh -c 'until [ -s ${CA} ]; do sleep 0.1; done' && cat ${SYSTEM_CA} ${
       if (!ctx || !env.MAIN_DB) return;
       const startMs = Date.now();
       const backup = await this.createBackup({
-        dir: "/workspace",
+        dir: ctx.workdir ?? "/workspace",
         name: `session-${ctx.sessionId}`,
         ttl: BACKUP_TTL_SEC,
-        excludes: ["node_modules", ".cache", "__pycache__", ".next", "target"],
+        excludes: ["node_modules", ".cache", "__pycache__", ".next", "target", ".oma-egress"],
         gitignore: true,
       });
       const elapsedMs = Date.now() - startMs;

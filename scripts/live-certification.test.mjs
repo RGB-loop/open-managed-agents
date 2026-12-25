@@ -349,6 +349,7 @@ test("default matrix names every supported provider and system certification lan
     defaultLiveCertificationLanes().map(({ provider }) => provider),
     [
       "blaxel",
+      "boxd",
       "boxlite",
       "boxrun",
       "cloudflare",
@@ -356,6 +357,8 @@ test("default matrix names every supported provider and system certification lan
       "cloudflare-bridge",
       "daytona",
       "e2b",
+      "groundbox",
+      "sandboxplease",
       "modal",
       "sprites",
       "superserve",

@@ -239,6 +239,63 @@ describe("Environment-aware Session lifecycle router", () => {
       `cleanup:workspace_01:${session.id}`,
     ]);
   });
+
+  it("deletes a Session whose Environment was already removed without failing", async () => {
+    const calls: string[] = [];
+    const router = new EnvironmentAwareSessionLifecycleRouter({
+      environments: { find: async () => null },
+      runtime: {
+        sessionStarted: async () => {},
+        sessionStopped: async () => {
+          calls.push("runtime.stop");
+        },
+      },
+      selfHostedWork: {
+        enqueue: async () => ({ type: "queued", work: {} as never }),
+        stop: async () => {
+          calls.push("work.stop");
+          return { type: "not_found" };
+        },
+      },
+      cleanupSession: async ({ sessionId }) => {
+        calls.push(`cleanup:${sessionId}`);
+      },
+    });
+
+    await expect(
+      router.sessionStopped({
+        workspaceId: "workspace_01",
+        sessionId: session.id,
+        session,
+        reason: "deleted",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(calls).toEqual([`cleanup:${session.id}`]);
+  });
+
+  it("keeps failing a non-deletion stop when the Environment is missing", async () => {
+    const router = new EnvironmentAwareSessionLifecycleRouter({
+      environments: { find: async () => null },
+      runtime: {
+        sessionStarted: async () => {},
+        sessionStopped: async () => {},
+      },
+      selfHostedWork: {
+        enqueue: async () => ({ type: "queued", work: {} as never }),
+        stop: async () => ({ type: "not_found" }),
+      },
+    });
+
+    await expect(
+      router.sessionStopped({
+        workspaceId: "workspace_01",
+        sessionId: session.id,
+        session,
+        reason: "archived",
+      }),
+    ).rejects.toThrow(/was not found while stopping Session/);
+  });
 });
 
 describe("Environment-aware Session event dispatch router", () => {
@@ -316,6 +373,37 @@ describe("Environment-aware Session event stream router", () => {
 
     expect(calls).toEqual(["runtime"]);
     expect(events).toEqual([{ type: "event_start", eventId: "event_01" }]);
+  });
+
+  it("forwards return() to an idle runtime stream instead of waiting for its next event", async () => {
+    let returnCalls = 0;
+    let wake: ((result: IteratorResult<never>) => void) | null = null;
+    const runtimeIterator: AsyncIterator<never> = {
+      next: () => new Promise((resolve) => { wake = resolve; }),
+      return: () => {
+        returnCalls += 1;
+        wake?.({ value: undefined as never, done: true });
+        wake = null;
+        return Promise.resolve({ value: undefined as never, done: true });
+      },
+    };
+    const router = new EnvironmentAwareSessionEventStreamRouter({
+      environments: { find: async () => managedEnvironment },
+      runtime: { subscribe: () => ({ [Symbol.asyncIterator]: () => runtimeIterator }) },
+      selfHosted: { subscribe: () => ({ [Symbol.asyncIterator]: () => runtimeIterator }) },
+    });
+    const iterator = router.subscribe({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session: { ...session, environmentId: managedEnvironment.id },
+    })[Symbol.asyncIterator]();
+    const pending = iterator.next();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await iterator.return?.();
+
+    expect(returnCalls).toBe(1);
+    await expect(pending).resolves.toEqual({ value: undefined, done: true });
   });
 
   it("streams self-hosted Session and thread lanes from the canonical store", async () => {

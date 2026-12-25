@@ -260,6 +260,41 @@
       "when": 1795286539759,
       "tag": "0036_bright_stellaris",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1796283666477,
+      "tag": "0037_condemned_thunderbolts",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1796307204698,
+      "tag": "0038_steep_gamma_corps",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1796570889470,
+      "tag": "0039_curious_vanisher",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1796696726299,
+      "tag": "0040_work_token_hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1797908582926,
+      "tag": "0041_sealed_egress_ca",
+      "breakpoints": true
     }
   ]
 }

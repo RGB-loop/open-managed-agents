@@ -6,7 +6,11 @@ export const SANDBOX_PROVIDER_PATHS = {
   daytona: "@open-managed-agents/sandbox-adapter-daytona",
   opensandbox: "@open-managed-agents/sandbox-adapter-opensandbox",
   e2b: "@open-managed-agents/sandbox-adapter-e2b",
+  groundbox: "@open-managed-agents/sandbox-adapter-groundbox",
+  sandboxplease: "@open-managed-agents/sandbox-adapter-sandboxplease",
   "cloudflare-bridge": "@open-managed-agents/managed-runtime-cloudflare-bridge",
+  mabox: "@open-managed-agents/sandbox-adapter-mabox",
+  boxd: "@open-managed-agents/sandbox-adapter-boxd",
 } as const;
 
 export type NodeSandboxProvider = keyof typeof SANDBOX_PROVIDER_PATHS;

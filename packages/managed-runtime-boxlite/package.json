@@ -29,8 +29,8 @@
     }
   },
   "devDependencies": {
-    "@boxlite-ai/boxlite": "0.13.1",
-    "@types/node": "^26.6.6",
+    "@boxlite-ai/boxlite": "0.16.1",
+    "@types/node": "^26.6.12",
     "vitest": "^5.0.5"
   }
 }

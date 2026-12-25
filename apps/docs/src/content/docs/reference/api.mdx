@@ -1,6 +1,6 @@
 ---
 title: API Endpoints
-description: Endpoint-by-endpoint REST reference for openma's /v1/* surface.
+description: "Complete /v1/* REST API reference for OpenMA: versioned Agents, Sessions, SSE event streaming, budgets, Environments, Vaults, Memory Stores, Skills, and Model Cards."
 ---
 
 import { Aside, LinkCard } from '@astrojs/starlight/components';
@@ -20,7 +20,12 @@ permission policies and conflicting toolset defaults return
 `400 invalid_request_error`; tool enabled/disabled settings are still accepted.
 The same validation applies when updating an Agent or creating/updating a Session
 with tool overrides. See [ACP sandbox permission mode](/reference/configuration/#acp-sandbox-permission-mode)
-for the three modes and the historical-data limitation.
+for the three modes and the historical-data limitation. When using
+`_oma.acp.agent.registry: "pi-acp@0.1.9"`, optional `_oma.acp.agent.pi_version`
+selects an exact `@earendil-works/pi-coding-agent` version in `>=1.3.0 <2`
+(defaults to `1.5.2`; invalid formats, unsupported ranges, or use with other
+adapters return `400 invalid_request_error`). See
+[ACP sandbox Pi version](/reference/configuration/#acp-sandbox-pi-version-pi-acp).
 
 ### `GET /v1/agents/:id`
 Get a single agent's current version.
@@ -75,6 +80,8 @@ Pass `Accept: text/event-stream` to switch to the SSE variant (or call `/v1/sess
 - `?include=chunks` — admit OMA extension events (token chunks, lifecycle, `system.user_message_*`, `session.warning`, extra spans like `aux.model_call`)
 - `?replay=1` (or `Last-Event-ID: <seq>` header) — replay persisted history before tailing
 
+On Node, the live `user.interrupt` event carries the same ID and `processed_at` as the history entry. Use it to distinguish an interrupted turn from normal completion.
+
 See [REST API → Stream session events](/build/api/#stream-session-events-sse) for the full event tables.
 
 ### `GET /v1/sessions/:id/log`
@@ -92,8 +99,19 @@ Streams one durable output. Filenames are a single path segment; parent or
 nested traversal is rejected. The Session is resolved in the authenticated
 workspace before the backing filesystem or object store is read.
 
+### `GET /v1/sessions/:id/trajectory`
+OpenMA extension (also available at `GET /v1/oma/sessions/:id/trajectory`) that returns the session's full trajectory. Optional `?format=` selects the wire projection:
+
+- `oma` *(default)* — canonical OMA Trajectory v1 (`oma.trajectory.v1`)
+- `atif` — Harbor ATIF v1.6 (`ATIF-v1.6`, RFC 0001) with sequential 1-based `steps`, paired `tool_calls` and `observation.results`, `reasoning_content`, and `final_metrics`
+- `anthropic_messages` — Anthropic Messages API array (`{ role, content }[]`)
+
+Unknown `format` values return `400`. Available on both Cloudflare and Node.
+
 ### `POST /v1/sessions/:id/messages`
 Chatbot one-shot: post a user turn AND stream the response in one HTTP call. Body: `{ "content": string | ContentBlock[] }`. Returns `text/event-stream` and auto-closes when the turn finishes (`session.status_idle`). For the fire-and-forget variant (when you already have a separate SSE consumer open), POST to `/v1/sessions/:id/events` instead with the user.message wrapped in `{events:[...]}` — returns `202`.
+
+On Node, if a managed tool is interrupted while an ordinary message is still queued, the message is processed in the next turn. Read the reply from the subsequent `agent.message`. The input’s `processed_at` records consumption only.
 
 ### `POST /v1/sessions/:id/cancel`
 Cancel a running session.
@@ -108,6 +126,13 @@ List environment templates.
 
 ### `POST /v1/environments`
 Create an environment. Body: `EnvironmentConfig`.
+
+For `config.networking.type: "limited"`:
+
+- `allowed_hosts` entries must be bare hostnames (`example.com`, exact match only) or leading wildcards (`*.example.com`, subdomains only, excluding apex). Schemes (`https://`), ports, paths, IPs, and malformed wildcards return `400 invalid_request_error`.
+- `allow_package_managers` (default `false`) must be `true` whenever `config.packages` has any non-empty package list; otherwise create/update returns `400 invalid_request_error` (even if registry hosts appear in `allowed_hosts`).
+- `allow_mcp_servers` (default `false`): when `false`, Session create/update returns `400 invalid_request_error` if the agent (or a predefined subagent) declares an MCP server whose host is not matched by `allowed_hosts`.
+- Existing stored legacy environments remain readable/listable and allow non-config updates; malformed legacy host entries fail closed at runtime.
 
 ### `GET /v1/environments/:id`
 Get one.
@@ -372,6 +397,9 @@ List runs. Filters: `status`, `agent_id`, `benchmark_id`, `limit`.
 
 ### `GET /v1/oma/evals/runs/:id`
 Get a run with per-case and per-trial results.
+
+### `GET /v1/oma/evals/runs/:id/tasks/:taskId/trials/:trialIndex/trajectory`
+Get the trajectory for one eval trial (works for both `messages` and `harbor` runs). Supports `?format=oma|atif|anthropic_messages` (default `oma`; unknown values return `400`). Returns `404` while a trial is still pending with no session or stored trajectory yet.
 
 ### `POST /v1/oma/evals/runs/:id/cancel`
 Cancel a run and interrupt its Sessions.

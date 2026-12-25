@@ -35,6 +35,24 @@ export { SqlSessionRuntimeProjectionPersistence } from "./session-runtime-projec
 export { SqlPersistedSessionEventStream } from "./session-event-polling-stream";
 export { SqlReplicatedSessionEventStream } from "./session-event-replicated-stream";
 export type { SqlReplicatedSessionEventStreamOptions } from "./session-event-replicated-stream";
+export {
+  SqlMergedSessionEventStream,
+  type SqlMergedSessionEventStreamOptions,
+} from "./session-event-merged-stream";
+export {
+  EPHEMERAL_DELTA_TABLE,
+  ensureEphemeralDeltaSchema,
+  ephemeralDeltaSchemaSql,
+  SqlEphemeralDeltaStore,
+  type EphemeralDeltaSqlDialect,
+} from "./ephemeral-delta-sql";
+export {
+  SESSION_WAKEUP_TABLE,
+  ensureSessionWakeupSchema,
+  sessionWakeupSchemaSql,
+  SqlSessionWakeupStore,
+  type SessionWakeupSqlDialect,
+} from "./session-wakeup-sql";
 export { SqlSessionRuntimeHistorySource } from "./session-runtime-history-sql-source";
 export { SqlSessionEventPersistence } from "./session-events-sql-persistence";
 export { SqlSessionEnvironmentSource } from "./session-environment-sql-source";
@@ -54,8 +72,20 @@ export { SqlTunnelPersistence } from "./tunnels-sql-persistence";
 export { SqlUserProfilePersistence } from "./user-profiles-sql-persistence";
 export { SqlVaultPersistence } from "./vaults-sql-persistence";
 export { SqlWorkFinalization } from "./work-finalization";
+export {
+  SqlWorkspaceUsageSource,
+  type SqlWorkspaceUsageSourceOptions,
+} from "./workspace-usage-sql-source";
 
 export * from "./work-bootstrap";
 export { SqlCustomToolInvocations, customInvocationSchema, customInvocationMysqlSchema, ensureMysqlCustomInvocationSchema } from './custom-tool-invocations';
 export { SqlToolRequestStore, managedToolRequestSchema, type SqlToolRequestStoreOptions } from './tool-dispatch-sql';
+export {
+  SqlSessionProjectionStore,
+  createSqlSessionProjectionEventSync,
+  sessionProjectionSchema,
+  type SqlCommittedProjectionEvent,
+  type SqlSessionProjectionDialect,
+  type SqlSessionProjectionStoreOptions,
+} from "./session-projection-sql";
 export { resolveSqlCoreCustomTools } from './core-custom-tools';

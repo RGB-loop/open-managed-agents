@@ -4,6 +4,7 @@ import {
   encodeGuiToolConfirmation,
   encodeGuiUserMessage,
   ingestManagedWireEvent,
+  newEventId,
 } from "./managed-event-bridge";
 
 describe("ingestManagedWireEvent", () => {
@@ -46,6 +47,25 @@ describe("ingestManagedWireEvent", () => {
 });
 
 describe("encodeGuiUserMessage / encodeGuiInterrupt / encodeGuiToolConfirmation", () => {
+  it("encodes without crypto.randomUUID (plain-HTTP, non-secure context)", () => {
+    const original = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
+    Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+    try {
+      const id = newEventId();
+      expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(newEventId()).not.toBe(id);
+      const result = encodeGuiUserMessage({
+        sessionId: "sess_1",
+        content: [{ type: "text", text: "hi" }],
+        text: "hi",
+      });
+      expect(result.ok).toBe(true);
+    } finally {
+      if (original) Object.defineProperty(crypto, "randomUUID", original);
+      else Reflect.deleteProperty(crypto, "randomUUID");
+    }
+  });
+
   it("encodes OpenMA user.message to CMA wire without delivery fields", () => {
     const result = encodeGuiUserMessage({
       sessionId: "sess_1",
@@ -108,7 +128,7 @@ describe("encodeGuiUserMessage / encodeGuiInterrupt / encodeGuiToolConfirmation"
   });
 });
 
-it.each(["session.thread_created", "session.thread_status_running", "session.thread_status_idle", "session.thread_status_terminated"])("keeps %s discoverable after the real common vendor codec", type => {
+it.each(["session.thread_created", "session.thread_status_running", "session.thread_status_rescheduled", "session.thread_status_idle", "session.thread_status_terminated"])("keeps %s discoverable after the real common vendor codec", type => {
   const gui=ingestManagedWireEvent({id:"thread-event",type,session_thread_id:"acp:claude:task",parent_thread_id:"sthr_primary",agent_name:"Researcher",processed_at:"2026-11-10T00:00:00Z"},{sessionId:"session"});
   expect(gui).toMatchObject({type,session_thread_id:"acp:claude:task",parent_thread_id:"sthr_primary",agent_name:"Researcher"});
   expect(gui).not.toHaveProperty("processed_at");

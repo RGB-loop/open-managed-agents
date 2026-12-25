@@ -16,9 +16,23 @@ const SECTIONS: Array<{ title: string; match: (id: string) => boolean; first?: s
   {
     title: 'Get Started',
     match: (id) =>
-      ['index', 'quickstart', 'concepts', 'sandboxes', 'claude-managed-agents-compatibility'].includes(id) ||
+      [
+        'index',
+        'quickstart',
+        'concepts',
+        'concepts/egress-and-credentials',
+        'sandboxes',
+        'claude-managed-agents-compatibility',
+      ].includes(id) ||
       id.startsWith('ecosystem/'),
-    first: ['index', 'quickstart', 'concepts', 'sandboxes', 'claude-managed-agents-compatibility'],
+    first: [
+      'index',
+      'quickstart',
+      'concepts',
+      'concepts/egress-and-credentials',
+      'sandboxes',
+      'claude-managed-agents-compatibility',
+    ],
   },
   { title: 'Use the Console', match: (id) => id.startsWith('console/'), first: ['console/getting-started'] },
   {
@@ -57,7 +71,7 @@ export const GET: APIRoute = async () => {
   const lines = [
     '# Open Managed Agents Documentation',
     '',
-    '> Open-source Claude Managed Agents alternative with OpenAI Agents API support. Self-host on Node + Docker or Cloudflare, or use hosted openma.ai.',
+    '> Open-source, self-hosted Claude Managed Agents and OpenAI Agents API platform with pluggable sandboxes (E2B, Daytona, Modal, Fly Sprites, Vercel, Blaxel, Cloudflare, Docker).',
     '',
     'Every page below is English. Simplified Chinese translations of some pages live under https://docs.openma.ai/zh-cn/.',
   ];

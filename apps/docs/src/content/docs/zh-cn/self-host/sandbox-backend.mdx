@@ -53,6 +53,22 @@ export type SandboxFactory = (
 | `daytona` | `@open-managed-agents/sandbox-adapter-daytona` |
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
+| `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
+| `sandboxplease` | `@open-managed-agents/sandbox-adapter-sandboxplease` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
+
+在 Node 沙箱后端中，设置 `SANDBOX_PROVIDER=sandboxplease` 和
+`SANDBOXPLEASE_API_KEY`。在工作区根目录安装可选 SDK `sandboxplease@0.5.0`，
+或在 Docker 构建的 `SANDBOX_PROVIDERS` 中包含该包。
+设置 `SANDBOXPLEASE_SANDBOX=e2b` 可固定使用 E2B，省略则自动路由。
+
+会话使用 Sandbox SDK v2 适配器：命令、文件、后台与 ACP 进程、托管 worker，
+以及所选提供商支持时的暂停/恢复和快照。SandboxPlease 的 exec 没有 stdin，
+进程的 stdin 是一个 FIFO，每次写入需要一次调用。
+`SANDBOXPLEASE_SIZE` 设置规格（默认 `small`），`SANDBOXPLEASE_IDLE_TIMEOUT_MS`
+设置空闲超时（默认为空闲暂停时间加 15 分钟），`SANDBOXPLEASE_MAX_LIFETIME_MS`
+设置单次运行时长（默认 1 小时）。SandboxPlease 没有标签，丢失句柄的沙箱会在空闲超时后结束，
+而不是被列出回收。不设置 `SANDBOX_IMAGE` 时使用默认模板。E2B 的积分模式无法启动任意容器镜像。
 
 空值、未知值或 `subprocess` 会抛错。仅当 `NODE_ENV=test` 时，`OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess` 才加载 `@open-managed-agents/sandbox/adapters/local-subprocess`。该适配器没有隔离边界。
 
@@ -119,7 +135,7 @@ loadManagedRuntimeProviderDriver({
 
 声明在 agent 上的 stdio MCP 服务器会被投影进 ACP session。URL MCP 服务器被改写成 `/v1/oma/mcp-proxy/{session}/{server}`，并带上 Work 的 `sessions_token`。上游 URL 和 vault 密钥留在控制面（`packages/acp-runtime/src/sandbox-agent.ts`）。
 
-`acp-sandbox` 的准备步骤使用 `AcpSandboxAgentStatePort`（只有 `writeFile` 和 `exec`）。原生 session 产物在检查点边界被复制到 `/workspace/.openma/harness-state/…`。这是 ACP session id 的文件系统恢复，不是虚拟机 fork。细节以及保留/删除策略见
+`acp-sandbox` 的准备步骤使用 `AcpSandboxAgentStatePort`（只有 `writeFile` 和 `exec`）。原生 session 产物在检查点边界被复制到 `/oma/harness-state/…`。这是 ACP session id 的文件系统恢复，不是虚拟机 fork。细节以及保留/删除策略见
 [Sandbox and persistence contracts](/self-host/sandbox-persistence/#acp-native-session-persistence)。
 
 Issue [#262](https://github.com/openma-ai/open-managed-agents/issues/262) 跟踪真实 ACP agent 与 `acp-sandbox` 的覆盖度。它是测试矩阵，不是本契约。
@@ -188,7 +204,7 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 | 浏览器 | `browser` 是可选的 harness 工具（`packages/agent-harness/src/tools.ts`），背后是 Workers 的 `BROWSER` 绑定和 `@open-managed-agents/browser-harness` | **不是沙箱 port。** 新的 VM 后端不会因为实现了 `ManagedSandboxPort` 就获得浏览器。打开页面的计费是 `browser_active_seconds`，由 Cloudflare SessionDO 发出 |
 | GPU | — | **缺口。** `Environment.config`、`SandboxPort`、`ManagedSandboxPort` 和符合性目录上都没有该字段 |
 | 多 session | 每个 `(workspace, environment, session, work)` 一份租约。Cloudflare 用 session id 作为容器键 | 跨 session 共享一个沙箱是**缺口**，把一个沙箱 fork 成第二个 session 也是**缺口**。子 agent 共享父沙箱 |
-| ACP 恢复 | `/workspace/.openma/…` 下的文件，加上 ACP `session/resume` | 需要 `writeFile` 和 `exec`。原生恢复按 agent profile 而定。opaque 适配器不承诺它 |
+| ACP 恢复 | `/oma/harness-state/…` 下的文件，加上 ACP `session/resume` | 需要 `writeFile` 和 `exec`。原生恢复按 agent profile 而定。opaque 适配器不承诺它 |
 | 进程内存检查点 | `RuntimeCheckpointPort` | **每个已发布预设都是缺口。** 在这个 port 接线之前，provider 快照只是 workspace 或 retained-runtime 状态 |
 
 ### 双向 stdin 是 ACP 契约的一部分
@@ -227,7 +243,9 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 | Node 托管运行时 | `createNodeManagedRuntime({ image })` 要求显式的镜像字符串。没有默认值 |
 | E2B 托管运行时 | 必须有 `SANDBOX_IMAGE`。为空时预设抛出 "SDK base fallback is disabled" |
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`，未设置时默认 `node:22-slim` |
+| Groundbox `sandboxFactory` | `GROUNDBOX_TEMPLATE`，其次 `SANDBOX_IMAGE`，否则使用 Groundbox 账户的默认模板 |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`，未设置时默认 `node:22-bookworm` |
+| boxd（Sandbox SDK v2） | `BOXD_SNAPSHOT`（boxd 快照名），否则使用 boxd 默认的 Ubuntu 镜像。不读取 `SANDBOX_IMAGE` |
 
 这些 factory 默认值只属于工具沙箱路径。它们并不承诺托管运行时预设会补上一个镜像。
 
@@ -240,7 +258,7 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 两个控制面共用同一个包安装器：`packages/sandbox/src/environment-packages.ts` 中的 `ensureEnvironmentPackages`。Cloudflare 在 SessionDO 预热时调用；Node 控制面在准备 sandbox 时经 `installEnvironmentPackages`（`packages/control-plane-node/src/lib/environment-packages.ts`）调用，并把安装出的工具目录加入 `PATH`。两边安装失败都会让 session 失败。
 
 - 暖标记 `/tmp/.oma-setup-warm` 匹配 → 无操作。
-- 只有 `/workspace/.oma-setup-restored` 匹配 → 重新跑 apt。语言包放在 `/workspace` 下，所以 workspace 恢复会把它们带回来。Apt 装到 `/usr`，workspace 备份不包含它。
+- 只有 `/oma/packages/.oma-setup-restored` 匹配 → 重新跑 apt。语言包放在 `/oma/packages`（工作区外）并随检查点恢复。Apt 装到 `/usr`，目录检查点不包含它。
 - 两个标记都没有 → 完整安装。
 - 输入里的 `gem` 会被接受然后跳过（基础镜像没有 Ruby）。
 - 选择了目录中的 sandbox 镜像时，其别名会写进两个标记。

@@ -28,7 +28,7 @@ describe("OpenAI resource compatibility using real application services", () => 
   it("reflects native template network/package changes without a separate template copy", async () => {
     const f = fixture();
     const created = await f.run("environments.templates.create", { name: null, network: { access: "disabled" }, packages: { python: ["numpy"] }, env: { API_TOKEN: "secret" } });
-    await f.environments.updateEnvironment({ environmentId: created.id, name: "Edited environment", config: { type: "cloud", networking: { type: "limited", allowedHosts: ["api.example.com"] }, packages: { npm: ["lodash"] } } });
+    await f.environments.updateEnvironment({ environmentId: created.id, name: "Edited environment", config: { type: "cloud", networking: { type: "limited", allowedHosts: ["api.example.com"], allowPackageManagers: true }, packages: { npm: ["lodash"] } } });
     expect(await f.run("environments.templates.retrieve", {}, { environment_template_id: created.id })).toMatchObject({ name: "Edited environment", network: { access: "restricted", allowed_domains: ["api.example.com"] }, packages: { npm: ["lodash"], python: [] } });
     expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: created.id })).toMatchObject({ env: { API_TOKEN: "secret" }, network: { access: "restricted", allowed_domains: ["api.example.com"] }, packages: { npm: ["lodash"] } });
   });
@@ -49,11 +49,39 @@ describe("OpenAI resource compatibility using real application services", () => 
   });
 
   it("reports runtime capabilities required by configuration that native agent fields cannot express", () => {
-    expect(auditAgentRuntimeMapping({ model: "gpt-5", reasoning: { effort: "low" }, tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }] })).toEqual([]);
+    expect(auditAgentRuntimeMapping({ model: "gpt-5", reasoning: { effort: "low" }, tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }, { type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "X-Workspace-Tag": "safe" } } }] })).toEqual([]);
     expect(auditAgentRuntimeMapping({ model: "gpt-5", multi_agent: { enabled: true }, reasoning: { effort: "minimal", summary: "auto" }, service_tier: "priority", text: { format: { type: "json_schema" }, verbosity: "high" }, tools: [{ type: "function", name: "lookup", defer_loading: true }, { type: "mcp", server_label: "local", transport: { type: "stdio", command: "node", cwd: "/workspace" }, required: true }, { type: "programmatic_tool_calling" }] })).toEqual(expect.arrayContaining([
       { path: "multi_agent", capability: "dynamic_subagents" }, { path: "reasoning.effort", capability: "reasoning_effort" }, { path: "service_tier", capability: "service_tier" },
       { path: "tools.0.defer_loading", capability: "deferred_tools" }, { path: "tools.1.transport", capability: "mcp_stdio" }, { path: "tools.1.required", capability: "mcp_required_initialization" }, { path: "tools.2", capability: "programmatic_tool_calling" },
     ]));
+  });
+
+  it("rejects sensitive and malformed HTTP MCP headers on agent create and update without persisting or echoing secrets", async () => {
+    const f = fixture();
+    await expect(
+      f.run("agents.create", {
+        model: "gpt-5",
+        tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { Authorization: "Bearer secret-val" } } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "sensitive_mcp_header", param: "tools.0.transport.headers" });
+    await expect(
+      f.run("agents.create", {
+        model: "gpt-5",
+        tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "Bad Header": "v" } } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_mcp_header", param: "tools.0.transport.headers" });
+    expect((await f.run("agents.list")).data).toEqual([]);
+
+    const saved = await f.run("agents.create", {
+      model: "gpt-5",
+      tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "X-Workspace-Tag": "safe" } } }],
+    });
+    expect(saved.tools[0].transport.headers).toEqual({ "X-Workspace-Tag": "safe" });
+    await expect(
+      f.run("agents.update", {
+        tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "X-Api-Key": "secret-val" } } }],
+      }, { agent_id: saved.id }),
+    ).rejects.toMatchObject({ status: 400, code: "sensitive_mcp_header", param: "tools.0.transport.headers" });
   });
 
   it("keeps nullable names and replacement metadata while updating the existing versioned agent", async () => {
@@ -91,6 +119,119 @@ describe("OpenAI resource compatibility using real application services", () => 
     expect(page).toMatchObject({ data: [{ id: first.id }], has_more: true });
     expect(await f.run("agents.list", {}, {}, { order: "asc", after: first.id })).toMatchObject({ data: [{ id: second.id }, { id: third.id }], has_more: false });
     await expect(f.run("agents.list", {}, {}, { after: "someone_elses_agent" })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("orders same-second resources by millisecond creation time and keeps integer created_at with ID tie-breaking", async () => {
+    const baseSec = 1_800_000_000;
+    let nowMs = baseSec * 1000 + 100;
+    const ids = {
+      agent: ["agent_zzz", "agent_aaa", "agent_tie_zzz", "agent_tie_aaa"],
+      vault: ["vault_zzz", "vault_aaa"],
+      credential: ["cred_zzz", "cred_aaa"],
+      environment: ["env_zzz", "env_aaa"],
+    };
+    const nextFrom = (queue: string[]) => {
+      const value = queue.shift();
+      if (!value) throw new Error("Unexpected extra ID request");
+      return value;
+    };
+    const shared = { workspaceId: "workspace_a", clock: { now: () => new Date(nowMs) } };
+    const vaultStore = new MemoryVaultStore();
+    const agents = new AgentsApplicationService({ ...shared, store: new MemoryAgentStore(), ids: { nextAgentId: () => nextFrom(ids.agent) } });
+    const vaults = new VaultsApplicationService({ ...shared, store: vaultStore, ids: { nextVaultId: () => nextFrom(ids.vault) } });
+    const credentials = new CredentialsApplicationService({
+      ...shared,
+      store: new MemoryCredentialStore(),
+      vaults: { find: async input => (await vaultStore.find(input))?.vault ?? null },
+      ids: { nextCredentialId: () => nextFrom(ids.credential) },
+      cliCatalog: { has: () => false },
+      validation: { validate: async () => ({ hasRefreshToken: false, mcpProbe: null, refresh: null, status: "indeterminate" }) },
+    });
+    const environments = new EnvironmentsApplicationService({ ...shared, store: new MemoryEnvironmentStore(), ids: { nextEnvironmentId: () => nextFrom(ids.environment) } });
+    const handler = createResourcesHandler({ agents, vaults, credentials, environments, secrets: fixture().secrets });
+    const run = async (
+      operation: OpenAIAgentsOperationRequest["operation"],
+      body: Record<string, unknown> = {},
+      params: Record<string, string> = {},
+      query: Record<string, string | number | boolean | string[]> = {},
+    ) => (await handler({ operation, body, params, query, headers: new Headers(), signal: new AbortController().signal })).body as Record<string, any>;
+
+    const assertSameSecondOrder = async (
+      listOp: OpenAIAgentsOperationRequest["operation"],
+      first: Record<string, any>,
+      second: Record<string, any>,
+      params: Record<string, string> = {},
+    ) => {
+      expect(first.created_at).toBe(baseSec);
+      expect(second.created_at).toBe(baseSec);
+      expect(second.id < first.id).toBe(true);
+
+      expect((await run(listOp, {}, params, { order: "asc" })).data.map((item: any) => item.id)).toEqual([first.id, second.id]);
+      expect((await run(listOp, {}, params, { order: "desc" })).data.map((item: any) => item.id)).toEqual([second.id, first.id]);
+
+      const ascFirst = await run(listOp, {}, params, { order: "asc", limit: 1 });
+      expect(ascFirst).toMatchObject({ data: [{ id: first.id, created_at: baseSec }], has_more: true });
+      const ascSecond = await run(listOp, {}, params, { order: "asc", limit: 1, after: first.id });
+      expect(ascSecond).toMatchObject({ data: [{ id: second.id, created_at: baseSec }], has_more: false });
+
+      const descFirst = await run(listOp, {}, params, { order: "desc", limit: 1 });
+      expect(descFirst).toMatchObject({ data: [{ id: second.id, created_at: baseSec }], has_more: true });
+      const descSecond = await run(listOp, {}, params, { order: "desc", limit: 1, after: second.id });
+      expect(descSecond).toMatchObject({ data: [{ id: first.id, created_at: baseSec }], has_more: false });
+    };
+
+    // Agents: .100Z ("agent_zzz") before .500Z ("agent_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstAgent = await run("agents.create", { model: "gpt-5", name: "First" });
+    nowMs = baseSec * 1000 + 500;
+    const secondAgent = await run("agents.create", { model: "gpt-5", name: "Second" });
+    await assertSameSecondOrder("agents.list", firstAgent, secondAgent);
+
+    // Genuine equal-millisecond tie-breaking still orders deterministically by ID
+    nowMs = baseSec * 1000 + 900;
+    const tieZ = await run("agents.create", { model: "gpt-5", name: "TieZ" });
+    const tieA = await run("agents.create", { model: "gpt-5", name: "TieA" });
+    expect((await run("agents.list", {}, {}, { order: "asc" })).data.map((item: any) => item.id)).toEqual([
+      firstAgent.id,
+      secondAgent.id,
+      tieA.id,
+      tieZ.id,
+    ]);
+    expect((await run("agents.list", {}, {}, { order: "desc" })).data.map((item: any) => item.id)).toEqual([
+      tieZ.id,
+      tieA.id,
+      secondAgent.id,
+      firstAgent.id,
+    ]);
+
+    // Vaults: .100Z ("vault_zzz") before .500Z ("vault_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstVault = await run("vaults.create", { name: "First Vault" });
+    nowMs = baseSec * 1000 + 500;
+    const secondVault = await run("vaults.create", { name: "Second Vault" });
+    await assertSameSecondOrder("vaults.list", firstVault, secondVault);
+
+    // Vault credentials: .100Z ("cred_zzz") before .500Z ("cred_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstCred = await run(
+      "vaults.credentials.create",
+      { name: "First Cred", auth: { type: "static_bearer", token: "tok-1", mcp_server_url: "https://mcp1.example.test" } },
+      { vault_id: firstVault.id },
+    );
+    nowMs = baseSec * 1000 + 500;
+    const secondCred = await run(
+      "vaults.credentials.create",
+      { name: "Second Cred", auth: { type: "static_bearer", token: "tok-2", mcp_server_url: "https://mcp2.example.test" } },
+      { vault_id: firstVault.id },
+    );
+    await assertSameSecondOrder("vaults.credentials.list", firstCred, secondCred, { vault_id: firstVault.id });
+
+    // Environment templates: .100Z ("env_zzz") before .500Z ("env_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstTemplate = await run("environments.templates.create", { name: "First Template" });
+    nowMs = baseSec * 1000 + 500;
+    const secondTemplate = await run("environments.templates.create", { name: "Second Template" });
+    await assertSameSecondOrder("environments.templates.list", firstTemplate, secondTemplate);
   });
 
   it("keeps native support records for inline session agents out of reusable agent APIs", async () => {
@@ -167,6 +308,24 @@ describe("OpenAI resource compatibility using real application services", () => 
     await expect(f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, network: { access: "enabled" } })).rejects.toMatchObject({ status: 400 });
     await expect(f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, network: { access: "restricted", allowed_domains: ["evil.example"] } })).rejects.toMatchObject({ status: 400 });
     expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, network: { access: "disabled" }, env: null })).toMatchObject({ network: { access: "disabled" }, env: null });
+    expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, env: { APP_ENV: "staging" } })).toMatchObject({ env: { TOKEN: "secret", APP_ENV: "staging" } });
+    expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, env: { TOKEN: "override", EXTRA: "1" } })).toMatchObject({ env: { TOKEN: "override", EXTRA: "1" } });
+  });
+
+  it("rejects reserved and invalid env var names on templates and resolved session environments", async () => {
+    const f = fixture();
+    for (const badName of ["PATH", "OMA_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "HTTPS_PROXY", "SSL_CERT_FILE", "BAD-NAME"]) {
+      await expect(
+        f.run("environments.templates.create", { env: { [badName]: "x" } }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", env: { [badName]: "x" } }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    const valid = await f.run("environments.templates.create", { env: { APP_ENV: "dev" } });
+    await expect(
+      f.run("environments.templates.update", { env: { OMA_SECRET: "x" } }, { environment_template_id: valid.id }),
+    ).rejects.toMatchObject({ status: 400 });
   });
 
   it("deletes the actual credential secret records when a vault is deleted", async () => {

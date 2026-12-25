@@ -29,18 +29,21 @@ import { eventsToMessagesAsync } from "./history/events-to-messages";
 import type { HarnessContext, HarnessInterface } from "./interface";
 import {
   PI_CONTEXT_OUTPUT_RESERVE_TOKENS,
-  resolvePiCompactionPolicy,
   type PiCompactionPolicy,
-  type PiCompactionResult,
 } from "./pi-compaction";
-import { readHarnessAgentModelSettings } from "./agent-model-settings";
 import {
-  resolveCompactionSummaryInstructions,
   resolveCompactionTriggerInputTokens,
 } from "./compaction-config";
-import { emitHarnessToolUseFromCall, isMcpTool } from "./tool-events";
+import { bindHarnessToolPermissionRuntime, emitHarnessToolUseFromCall } from "./tool-events";
+import { emitToolResult, toolResultFamilyForToolName } from "@open-managed-agents/session-runtime-contract/tool-result";
 import { withPiRuntimeRequestOptions } from "./pi-provider";
 import { createPiToolAssembly } from "./assembly/adapters/pi";
+import { resolveReassemblyConfig } from "./assembly/reassembly-config";
+import {
+  measureContextWindowUsage,
+  resolveContextWindowPolicy,
+  type ContextWindowPolicyStrategy,
+} from "./assembly/strategies/context-window";
 import { toolsToPi, valueToPiContent } from "./pi-loop-tools";
 
 const EMPTY_USAGE: Usage = {
@@ -68,6 +71,8 @@ interface PiRunOutcome {
 export interface PiHarnessOptions {
   /** Replace the required default policy; the compaction capability remains active. */
   compaction?: PiCompactionPolicy;
+  /** Pluggable context-window policy override (defaults to agent `context_window_policy`). */
+  contextWindowPolicy?: ContextWindowPolicyStrategy;
 }
 
 /**
@@ -79,6 +84,11 @@ export interface PiHarnessOptions {
  */
 export class PiHarness implements HarnessInterface {
   constructor(private readonly options: PiHarnessOptions = {}) {}
+
+  private resolveWindowPolicy(ctx: HarnessContext): ContextWindowPolicyStrategy {
+    if (this.options.contextWindowPolicy) return this.options.contextWindowPolicy;
+    return resolveContextWindowPolicy(resolveReassemblyConfig(ctx.agent));
+  }
 
   async run(ctx: HarnessContext): Promise<void> {
     if (parkUnknownToolRetry(ctx.runtime)) return;
@@ -94,16 +104,18 @@ export class PiHarness implements HarnessInterface {
       return;
     }
 
-    await this.compactIfInsufficientOutputRoom(ctx);
-    const proactivelyCompacted = await this.compactBeforeTurn(ctx);
-    let outcome = await this.runAgentOnce(ctx);
+    const windowPolicy = this.resolveWindowPolicy(ctx);
+    const compactedForOutputRoom = await this.compactIfInsufficientOutputRoom(ctx, windowPolicy);
+    const proactivelyCompacted = compactedForOutputRoom
+      || await this.compactBeforeTurn(ctx, windowPolicy);
+    let outcome = await this.runAgentOnce(ctx, windowPolicy);
     if (
       !ctx.runtime.abortSignal?.aborted
       && !proactivelyCompacted
       && shouldRetryPiTurnAfterCompaction(outcome, ctx.pi.model)
     ) {
-      const recovered = await this.compactBeforeTurn(ctx, true);
-      if (recovered) outcome = await this.runAgentOnce(ctx);
+      const recovered = await this.compactBeforeTurn(ctx, windowPolicy, true);
+      if (recovered) outcome = await this.runAgentOnce(ctx, windowPolicy);
     }
 
     if (ctx.budget?.reached) return;
@@ -121,7 +133,10 @@ export class PiHarness implements HarnessInterface {
     }
   }
 
-  private async runAgentOnce(ctx: HarnessContext): Promise<PiRunOutcome> {
+  private async runAgentOnce(
+    ctx: HarnessContext,
+    windowPolicy: ContextWindowPolicyStrategy,
+  ): Promise<PiRunOutcome> {
     const modelMessages = await eventsToMessagesAsync(ctx.runtime.history.getEvents(), ctx.fileFetcher);
     const messages = dropTrailingAssistantPiMessages(
       modelMessagesToPi(modelMessages, ctx.pi!.model),
@@ -139,7 +154,10 @@ export class PiHarness implements HarnessInterface {
     let providerFailure: AssistantMessage | undefined;
     let producedOutput = false;
 
-    const toolAssembly = createPiToolAssembly(ctx);
+    bindHarnessToolPermissionRuntime(ctx.runtime, ctx.tools as Record<string, any>);
+    const toolAssembly = this.options.contextWindowPolicy
+      ? createPiToolAssembly(ctx, { contextWindowPolicy: windowPolicy })
+      : createPiToolAssembly(ctx);
     const bootstrapMessages = toolAssembly.bootstrapTurnMessages.map((message) => ({
       role: message.role,
       content: message.content,
@@ -252,8 +270,11 @@ export class PiHarness implements HarnessInterface {
     return { producedOutput, ...(providerFailure ? { providerFailure } : {}) };
   }
 
-  private async compactIfInsufficientOutputRoom(ctx: HarnessContext): Promise<void> {
-    if (!ctx.pi || ctx.pi.model.contextWindow <= 0) return;
+  private async compactIfInsufficientOutputRoom(
+    ctx: HarnessContext,
+    windowPolicy: ContextWindowPolicyStrategy,
+  ): Promise<boolean> {
+    if (!ctx.pi || ctx.pi.model.contextWindow <= 0) return false;
     const events = ctx.runtime.history.getEvents();
     const modelMessages = await eventsToMessagesAsync(events, ctx.fileFetcher);
     const messages = modelMessagesToPi(modelMessages, ctx.pi.model);
@@ -267,85 +288,76 @@ export class PiHarness implements HarnessInterface {
       : 0;
     const remaining = ctx.pi.model.contextWindow - messageTokens - systemTokens - toolTokens;
     if (remaining < PI_CONTEXT_OUTPUT_RESERVE_TOKENS) {
-      await this.compactBeforeTurn(ctx, true);
+      return await this.compactBeforeTurn(ctx, windowPolicy, true);
     }
+    return false;
   }
 
-  private async compactBeforeTurn(ctx: HarnessContext, force: boolean = false): Promise<boolean> {
-    const metadata = (ctx.agent.metadata ?? {}) as Record<string, unknown>;
-    const summaryInstructions = resolveCompactionSummaryInstructions(ctx.agent);
-    const policy = this.options.compaction === undefined
-      ? resolvePiCompactionPolicy(metadata, summaryInstructions)
-      : this.options.compaction;
+  private async compactBeforeTurn(
+    ctx: HarnessContext,
+    windowPolicy: ContextWindowPolicyStrategy,
+    force: boolean = false,
+  ): Promise<boolean> {
     if (!ctx.pi) return false;
-
+    const metadata = (ctx.agent.metadata ?? {}) as Record<string, unknown>;
+    const reassemblyConfig = resolveReassemblyConfig(ctx.agent);
     const events = ctx.runtime.history.getEvents();
     const modelMessages = await eventsToMessagesAsync(events, ctx.fileFetcher);
     const messages = modelMessagesToPi(modelMessages, ctx.pi.model);
     const piTools = toolsToPi(ctx);
-    const compactionCtx = {
+    const triggerTokens = resolveCompactionTriggerInputTokens(
+      ctx.pi.model,
+      ctx.agent,
+      metadata,
+    );
+    const usage = measureContextWindowUsage({
+      events,
       messages,
-      model: ctx.pi.model,
       systemPrompt: ctx.systemPrompt,
       tools: piTools,
-      compactionTriggerInputTokens: resolveCompactionTriggerInputTokens(
-        ctx.pi.model,
-        ctx.agent,
-        metadata,
-      ),
+      model: ctx.pi.model,
+      triggerTokens,
+    });
+    const transitionCtx = {
+      events,
+      usage,
+      messages,
+      model: ctx.pi.model,
+      models: ctx.pi.models,
+      systemPrompt: ctx.systemPrompt,
+      tools: piTools,
+      runtime: ctx.runtime,
+      agent: ctx.agent,
+      config: reassemblyConfig,
+      sessionId: ctx.session_id,
+      abortSignal: ctx.runtime.abortSignal,
+      force,
+      ...(this.options.compaction ? { compactionPolicyOverride: this.options.compaction } : {}),
+      requestOptions: withPiRuntimeRequestOptions(ctx.pi, {
+        ...(ctx.pi.thinkingLevel !== undefined && ctx.pi.thinkingLevel !== "off"
+          ? { reasoning: ctx.pi.thinkingLevel }
+          : {}),
+      }, {
+        systemPrompt: ctx.systemPrompt,
+        messages,
+        tools: piTools,
+      }),
     };
-    if (!force && !policy.shouldCompact(events, compactionCtx)) return false;
+    if (!force && !windowPolicy.shouldTransition(transitionCtx)) return false;
 
     try {
-      const result = await policy.compact(events, {
-        ...compactionCtx,
-        models: ctx.pi.models,
-        runtime: ctx.runtime,
-        sessionId: ctx.session_id,
-        abortSignal: ctx.runtime.abortSignal,
-        requestOptions: withPiRuntimeRequestOptions(ctx.pi, {
-          ...(ctx.pi.thinkingLevel !== undefined && ctx.pi.thinkingLevel !== "off"
-            ? { reasoning: ctx.pi.thinkingLevel }
-            : {}),
-        }, {
-          systemPrompt: compactionCtx.systemPrompt,
-          messages: compactionCtx.messages,
-          tools: compactionCtx.tools,
-        }),
-      });
-      const compacted = this.persistCompaction(result, ctx);
-      // §6 post-compaction re-assembly runs when `createPiToolAssembly` builds the
-      // next turn (skill/tool retention + `oma.context_reassembled` marker).
-      return compacted;
+      const result = await windowPolicy.transition(transitionCtx);
+      // §6 post-compaction / post-window-reset re-assembly runs when
+      // `createPiToolAssembly` builds the next turn (skill/tool retention +
+      // `oma.context_reassembled` marker).
+      return result.transitioned;
     } catch (error) {
-      // Context compaction is a best-effort optimization. The canonical
+      // Context window transition is a best-effort optimization. The canonical
       // history remains untouched when a policy/model fails, so the main
       // turn can still run and a later turn can retry.
-      console.warn(`[pi-compact] ${policy.name} failed: ${(error as Error).message}`);
+      console.warn(`[pi-compact] ${windowPolicy.name} failed: ${(error as Error).message}`);
       return false;
     }
-  }
-
-  private persistCompaction(
-    result: PiCompactionResult | null,
-    ctx: HarnessContext,
-  ): boolean {
-    if (!result) return false;
-    const hasContent = result.summary.some(
-      (block) => (block.type === "text" && block.text.trim().length > 0)
-        || block.type === "image"
-        || block.type === "document",
-    );
-    if (!hasContent) return false;
-    ctx.runtime.broadcast({
-      type: "agent.thread_context_compacted",
-      original_message_count: result.original_message_count,
-      compacted_message_count: result.compacted_message_count,
-      summary: result.summary,
-      trigger: "auto",
-      pre_tokens: result.pre_tokens,
-    });
-    return true;
   }
 }
 
@@ -468,6 +480,7 @@ async function translatePiEvent(
         }
         runtime.broadcast({
           type: "agent.thinking",
+          id,
           thinking_id: id,
           text: block.thinking,
           ...(block.thinkingSignature
@@ -482,6 +495,7 @@ async function translatePiEvent(
         }
         runtime.broadcast({
           type: "agent.message",
+          id,
           message_id: id,
           content: [{ type: "text", text: block.text.replace(/\s+$/, "") }],
         });
@@ -489,12 +503,13 @@ async function translatePiEvent(
       } else if (block.type === "toolCall") {
         const streamId = state.toolIds.get(index);
         if (streamId) await runtime.broadcastToolInputEnd(streamId, "completed");
-        emitHarnessToolUseFromCall(
+        await emitHarnessToolUseFromCall(
           runtime,
           ctx.tools as Record<string, unknown>,
           block.id,
           block.name,
           block.arguments as Record<string, unknown>,
+          { agent: ctx.agent, skillMounts: ctx.skillMounts },
         );
         producedOutput = true;
       }
@@ -529,27 +544,35 @@ async function translatePiEvent(
     };
   }
 
-  if (event.type === "tool_execution_end") {
-    const details = event.result?.details as { openmaPendingConfirmation?: boolean; openmaDispatchedUnknown?: boolean } | undefined;
-    if (!details?.openmaPendingConfirmation) {
-      const content = piContentToWire(event.result?.content ?? []);
-      if (isMcpTool(event.toolName)) {
-        runtime.broadcast({
-          type: "agent.mcp_tool_result",
-          mcp_tool_use_id: event.toolCallId,
-          content,
-          parent_event_id: event.toolCallId,
-          ...((event.isError || details?.openmaDispatchedUnknown) && { is_error: true }),
-        } as SessionEvent);
-      } else {
-        runtime.broadcast({
-          type: "agent.tool_result",
-          tool_use_id: event.toolCallId,
-          content,
-          parent_event_id: event.toolCallId,
-          is_error: event.isError || details?.openmaDispatchedUnknown,
-        } as SessionEvent);
-      }
+  // Emit tool results on `message_end` (`role === "toolResult"`), which Pi fires
+  // strictly in assistant source (admission) order even when `toolExecution: "parallel"`
+  // completes individual tools out of order.
+  if (event.type === "message_end" && event.message.role === "toolResult") {
+    const message = event.message;
+    const details = message.details as {
+      openmaPendingConfirmation?: boolean;
+      openmaDispatchedUnknown?: boolean;
+      openmaToolHeld?: boolean;
+      externalHandle?: string;
+    } | undefined;
+    if (details?.openmaToolHeld) {
+      runtime.broadcast({
+        type: "agent.tool_held",
+        tool_use_id: message.toolCallId,
+        parent_event_id: message.toolCallId,
+        ...(typeof details.externalHandle === "string" && details.externalHandle.length > 0
+          ? { external_handle: details.externalHandle }
+          : {}),
+      } as unknown as SessionEvent);
+    } else if (!details?.openmaPendingConfirmation) {
+      const content = piContentToWire(message.content ?? []);
+      emitToolResult(runtime, {
+        family: toolResultFamilyForToolName(message.toolName),
+        toolUseId: message.toolCallId,
+        content,
+        isError: Boolean(message.isError || details?.openmaDispatchedUnknown),
+        normalizeEventContent: true,
+      });
     }
   }
 

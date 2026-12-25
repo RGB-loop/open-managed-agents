@@ -1,23 +1,41 @@
 import { execFile } from "node:child_process";
+import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+
+import {
+  SESSION_PLATFORM_ROOT,
+  SESSION_WORKSPACE_ROOT,
+  type SessionSkillResourceFact,
+} from "@open-managed-agents/runtime-resource-contract";
 
 import type {
   AcpStatefulAgentSpec,
 } from "@open-managed-agents/acp-runtime/native-state";
+import { parsePiInstalledHarnessVersion } from "@open-managed-agents/acp-runtime/registry-pins";
 import {
   captureAcpSandboxAgentState,
   hasRequiredAcpSandboxAgentState,
   materializeAcpSandboxAgentState,
   prepareAcpSandboxAgent,
+  registerAcpHarnessSkills,
   releaseAcpSandboxAgentState,
   restoreAcpSandboxAgentState,
   type AcpSandboxAgentPreparation,
   type AcpSandboxAgentStatePort,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
-import { randomUUID } from "node:crypto";
-import { buildManagedEventRecoveryPrompt, type ManagedRecoveryEvent } from "./semantic-recovery.js";
+import {
+  recoverAcpContext,
+  type AcpCanonicalPosition,
+  type AcpCompactionBoundaryPayload,
+  type AcpCompactionPersistenceResult,
+  type AcpRecoveryEvent,
+  type AcpRecoverySummarizer,
+  type RecoverAcpContextResult,
+} from "@open-managed-agents/agent-harness";
+import type { ManagedRecoveryEvent } from "./semantic-recovery.js";
 import type { AcpSession, AcpRuntime, SessionOptions } from "@open-managed-agents/acp-runtime";
 import type {
   SessionHostEvent,
@@ -25,6 +43,7 @@ import type {
 } from "@openma/common/session-kernel";
 
 import type {
+  ManagedHarnessRecoveryReason,
   ManagedHarnessSessionStartCommand,
   ManagedHarnessSessionStatePort,
   ManagedHarnessSessionStatePreparation,
@@ -33,11 +52,72 @@ import type {
 export interface NodeAcpHarnessStateIo extends AcpSandboxAgentStatePort {
   readFile(path: string): Promise<string>;
   writeFileBytes(path: string, content: Uint8Array): Promise<void>;
+  /** Host directory backing `/oma` (`PLATFORM_ROOT`). When absent, protocol
+   * `/oma` paths are handled natively by the backing sandbox/container. */
+  readonly platformPath?: string;
 }
 
 export interface NodeAcpHarnessStateIoOptions {
   /** Actual path mounted at the protocol-level `/workspace`. */
   workspacePath?: string;
+  /** Actual host path backing `/oma` (`SESSION_PLATFORM_ROOT`). Outside
+   * containers (e.g. host tests on macOS or temp workspaces), defaults to a
+   * sibling directory outside `workspacePath` so nothing is written into the
+   * task workspace and `/oma` is never touched on read-only host filesystems. */
+  platformPath?: string;
+}
+
+const OMA_ROOT_TOKEN = /(^|[\s'"=:(`])(\/oma)(?=$|[\/\s'"`;:)|&<>])/g;
+
+function isWritablePlatformRoot(): boolean {
+  try {
+    accessSync(SESSION_PLATFORM_ROOT, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isUnderTmpdir(path: string): boolean {
+  const normalized = resolve(path);
+  const tmp = resolve(tmpdir());
+  return normalized === tmp
+    || normalized.startsWith(`${tmp}/`)
+    || normalized.startsWith("/tmp/")
+    || normalized.startsWith("/private/tmp/");
+}
+
+/**
+ * Resolve the host directory that backs `/oma` (`SESSION_PLATFORM_ROOT`) for
+ * an in-process Node supervisor or test fixture.
+ *
+ * Inside a real container where `/oma` is writable and `workspacePath` is not
+ * an isolated host temp directory, this returns `/oma`. On host-backed tests
+ * (e.g. macOS or temp workspaces), it returns a dedicated sibling directory
+ * outside `workspacePath` so task directories stay completely clean and
+ * concurrent tests never collide.
+ */
+export function resolveHostPlatformPath(
+  workspacePath: string = SESSION_WORKSPACE_ROOT,
+  explicitPlatformPath?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (explicitPlatformPath !== undefined && explicitPlatformPath.length > 0) {
+    return explicitPlatformPath;
+  }
+  const envRoot = env.OPENMA_PLATFORM_ROOT?.trim();
+  if (envRoot) return envRoot;
+  if (isWritablePlatformRoot() && !isUnderTmpdir(workspacePath)) {
+    return SESSION_PLATFORM_ROOT;
+  }
+  const localSandboxOma = join(workspacePath, ".mnt", "oma");
+  if (workspacePath !== SESSION_WORKSPACE_ROOT && existsSync(localSandboxOma)) {
+    return localSandboxOma;
+  }
+  if (workspacePath !== SESSION_WORKSPACE_ROOT && workspacePath !== "/") {
+    return join(dirname(workspacePath), `.oma-platform-${basename(workspacePath)}`);
+  }
+  return join(tmpdir(), "openma-platform");
 }
 
 /** Node filesystem/process adapter used from inside Docker, MicroVMs and
@@ -45,15 +125,26 @@ export interface NodeAcpHarnessStateIoOptions {
 export function createNodeAcpHarnessStateIo(
   options: NodeAcpHarnessStateIoOptions = {},
 ): NodeAcpHarnessStateIo {
-  const workspacePath = options.workspacePath ?? "/workspace";
+  const workspacePath = options.workspacePath ?? SESSION_WORKSPACE_ROOT;
+  const platformPath = resolveHostPlatformPath(workspacePath, options.platformPath);
   const resolveProtocolPath = (path: string): string => {
-    if (path === "/workspace") return workspacePath;
-    if (path.startsWith("/workspace/")) {
-      return join(workspacePath, path.slice("/workspace/".length));
+    if (path === SESSION_PLATFORM_ROOT) return platformPath;
+    if (path.startsWith(`${SESSION_PLATFORM_ROOT}/`)) {
+      return join(platformPath, path.slice(SESSION_PLATFORM_ROOT.length + 1));
+    }
+    if (path === SESSION_WORKSPACE_ROOT) return workspacePath;
+    if (path.startsWith(`${SESSION_WORKSPACE_ROOT}/`)) {
+      return join(workspacePath, path.slice(SESSION_WORKSPACE_ROOT.length + 1));
     }
     return path;
   };
+  const rewriteCommand = (command: string): string => (
+    platformPath === SESSION_PLATFORM_ROOT
+      ? command
+      : command.replace(OMA_ROOT_TOKEN, (_match, lead: string) => `${lead}${platformPath}`)
+  );
   return {
+    platformPath,
     async readFile(path) {
       return readFile(resolveProtocolPath(path), "utf8");
     },
@@ -68,7 +159,7 @@ export function createNodeAcpHarnessStateIo(
       await writeFile(resolved, content);
     },
     async exec(command) {
-      const result = await promisify(execFile)("/bin/sh", ["-c", command], {
+      const result = await promisify(execFile)("/bin/sh", ["-c", rewriteCommand(command)], {
         cwd: workspacePath,
         maxBuffer: 16 * 1024 * 1024,
       });
@@ -86,6 +177,12 @@ export interface AcpHarnessResolvedSession {
   mcpServers?: SessionOptions["mcpServers"];
   additionalDirectories?: string[];
   sessionRequestMeta?: Record<string, unknown>;
+  /** Mounted Session skills under `/oma/skills/...` to register into the
+   * harness's native skills discovery directory after native state setup. */
+  skills?: readonly SessionSkillResourceFact[];
+  /** Resolved session workspace root used to verify native skill links stay
+   * outside the task workspace tree. */
+  workspaceRoot?: string;
 }
 
 export interface AcpNativeSessionStateOptions {
@@ -129,24 +226,50 @@ export class AcpNativeSessionState implements ManagedHarnessSessionStatePort {
   ): Promise<ManagedHarnessSessionStatePreparation> {
     const { canonicalCompletedTurnId, ...sessionCommand } = command;
     const resolved = await this.options.resolveSession(sessionCommand);
+    const platformPath = this.options.io.platformPath;
+    const agentHomesRoot = platformPath !== undefined && platformPath !== SESSION_PLATFORM_ROOT
+      ? join(platformPath, "agent-homes")
+      : `${SESSION_PLATFORM_ROOT}/agent-homes`;
     const preparation = prepareAcpSandboxAgent({
       sessionId: sessionCommand.sessionId,
       agent: resolved.agent,
+      stateRoot: `${SESSION_PLATFORM_ROOT}/harness-state`,
+      agentHomesRoot,
     });
     await materializeAcpSandboxAgentState(this.options.io, preparation);
     const checkpoint = await this.#readCheckpoint(preparation);
+    let piVersionMismatch = false;
     if (checkpoint !== null && (
       checkpoint.harness?.id !== this.options.harness?.id
       || checkpoint.harness?.version !== this.options.harness?.version
       || checkpoint.harness?.digest !== this.options.harness?.digest
     )) {
-      throw new Error("Native checkpoint harness version does not match the selected harness; create a new Session");
+      const samePiAdapterDifferentPi = checkpoint.harness?.id === "pi-acp"
+        && this.options.harness?.id === "pi-acp"
+        && checkpoint.harness?.digest === this.options.harness?.digest
+        && checkpoint.harness?.version !== undefined
+        && this.options.harness?.version !== undefined
+        && (() => {
+          const prev = parsePiInstalledHarnessVersion(checkpoint.harness!.version);
+          const next = parsePiInstalledHarnessVersion(this.options.harness!.version);
+          return prev !== null && next !== null && prev.adapterVersion === next.adapterVersion && prev.piVersion !== next.piVersion;
+        })();
+      if (samePiAdapterDifferentPi) {
+        // Pi session files written by one Pi version may not load in another;
+        // fall back safely to canonical history recovery instead of crashing resume.
+        piVersionMismatch = true;
+      } else {
+        throw new Error("Native checkpoint harness version does not match the selected harness; create a new Session");
+      }
     }
     const resumeAcpSessionId = checkpoint?.acp_session_id
       ?? sessionCommand.acpSessionId;
     let semanticRecoveryReason: ManagedHarnessSessionStatePreparation["semanticRecoveryReason"];
     let usableResumeId = resumeAcpSessionId;
-    if (canonicalCompletedTurnId !== undefined
+    if (piVersionMismatch) {
+      usableResumeId = undefined;
+      semanticRecoveryReason = "native-state-stale";
+    } else if (canonicalCompletedTurnId !== undefined
       && checkpoint?.last_completed_turn_id !== canonicalCompletedTurnId) {
       usableResumeId = undefined;
       semanticRecoveryReason = "native-state-stale";
@@ -160,6 +283,13 @@ export class AcpNativeSessionState implements ManagedHarnessSessionStatePort {
         usableResumeId = undefined;
         semanticRecoveryReason = "native-state-missing";
       }
+    }
+    if (resolved.skills && resolved.skills.length > 0) {
+      await registerAcpHarnessSkills(this.options.io, {
+        binding: preparation.binding,
+        skills: resolved.skills,
+        ...(resolved.workspaceRoot === undefined ? {} : { workspaceRoot: resolved.workspaceRoot }),
+      });
     }
     this.#records.set(sessionCommand.sessionId, {
       preparation,
@@ -322,12 +452,14 @@ export function createAcpNativeSessionState(
   return new AcpNativeSessionState(options);
 }
 
-/** Resident consumers check the native allowlist between canonical roots, not
- * between continuation/revision prompts. A missing allowlist closes the actual
- * old process and starts a fresh session before permission verification/consume.
- * The stable proxy lets the common host keep its dispatch identity; it does not
- * invent a native session or replay any input. */
-export function createRecoverableNativeSession(options: {
+export type RecoverableNativeHistoryResult =
+  | readonly ManagedRecoveryEvent[]
+  | {
+      events: readonly ManagedRecoveryEvent[];
+      snapshotPosition?: AcpCanonicalPosition | null;
+    };
+
+export interface RecoverableNativeSessionOptions {
   session: AcpSession;
   sessionOptions: SessionOptions;
   runtime: AcpRuntime;
@@ -335,66 +467,112 @@ export function createRecoverableNativeSession(options: {
   sessionId(): string;
   nativeReady(session: AcpSession): void;
   instructions(): string;
-  history(): Promise<readonly ManagedRecoveryEvent[]>;
+  history(): Promise<RecoverableNativeHistoryResult>;
+  /** Initial recovery reason when startup native state was missing or stale. */
+  initialRecoveryReason?: ManagedHarnessRecoveryReason;
+  /** Active thread lane for canonical compaction window selection. */
+  threadId?(): string;
+  /** Canonical IDs of the current prompt (and batch siblings) to exclude by identity. */
+  currentInputIds?(): ReadonlySet<string>;
+  /** Resolved model context budget (tokens) and optional character ceiling. */
+  budget?(): { budgetTokens: number; maxCharacters?: number };
+  /** Optional character trigger ceiling (compacts instead of truncating). */
   maxCharacters?: number;
-}): {session: AcpSession; beforeRootPrompt(): Promise<void>} {
+  /** Portable compaction summarizer seam. */
+  summarize?: AcpRecoverySummarizer;
+  /** Host-owned fenced persistence seam for newly produced compaction boundaries. */
+  persistCompaction?: (
+    boundary: AcpCompactionBoundaryPayload,
+  ) => Promise<AcpCompactionPersistenceResult>;
+  /** Observer/publisher notified after recovery completes (before model dispatch). */
+  onRecovered?(report: {
+    reason: ManagedHarnessRecoveryReason;
+    result: RecoverAcpContextResult;
+  }): Promise<void> | void;
+}
+
+const DEFAULT_RECOVERY_BUDGET_TOKENS = 8_000;
+
+/** Resident consumers check the native allowlist between canonical roots, not
+ * between continuation/revision prompts. A missing allowlist closes the actual
+ * old process and starts a fresh session before permission verification/consume.
+ * The stable proxy lets the common host keep its dispatch identity; it does not
+ * invent a native session or replay any input. */
+export function createRecoverableNativeSession(
+  options: RecoverableNativeSessionOptions,
+): { session: AcpSession; beforeRootPrompt(): Promise<void> } {
   let session = options.session;
   let firstPrompt = true;
   let completedPrompt = false;
-  let recover = false;
-  const wrapped = new Proxy(session, {get(_target, property) {
-    if (property === "prompt") return async function*(...args: Parameters<AcpSession["prompt"]>) {
-      let text = args[0];
-      const platform = firstPrompt && options.instructions()
-        ? `<openma-platform>\n${options.instructions()}\n</openma-platform>\n\n` : "";
-      if (recover) {
-        if (typeof text !== "string") throw new Error("Native recovery requires canonical text input");
-        // Never deduplicate canonical history by the current request's text:
-        // a prior, completed input can legitimately have identical wording.
-        const placeholder = `current-${randomUUID()}`;
-        const maximum = Math.max(1024, options.maxCharacters ?? 32000);
-        const template = buildManagedEventRecoveryPrompt(await options.history(), placeholder, {
-          reason: "native-state-missing", maxCharacters: maximum,
-        });
-        const historyStart = template.indexOf("Recovered conversation:\n") + "Recovered conversation:\n".length;
-        const currentStart = template.lastIndexOf(`\nCurrent request:\n${placeholder}\n</openma-recovery>`);
-        if (currentStart < historyStart) throw new Error("Invalid native recovery envelope");
-        const prefix = template.slice(0, historyStart);
-        const closing = "\n</openma-recovery>";
-        const label = "\nCurrent request:\n";
-        const payloadBudget = maximum - platform.length - prefix.length - label.length - closing.length;
-        if (payloadBudget < 256) throw new Error("Platform context exceeds native recovery budget");
-        const currentBudget = Math.floor(payloadBudget * 0.6);
-        const marker = "\n… [current request truncated] …\n";
-        const available = Math.max(0, currentBudget - marker.length);
-        const current = text.length <= currentBudget ? text
-          : text.slice(0, Math.ceil(available / 2)) + marker + text.slice(text.length - Math.floor(available / 2));
-        let history = template.slice(historyStart, currentStart);
-        const historyBudget = payloadBudget - current.length;
-        if (history.length > historyBudget) {
-          const omitted = "… earlier history omitted …\n";
-          history = omitted + history.slice(-(historyBudget - omitted.length));
-        }
-        text = prefix + history + label + current + closing;
-        recover = false;
+  let recoverReason: ManagedHarnessRecoveryReason | undefined = options.initialRecoveryReason;
+  const wrapped = new Proxy(session, {
+    get(_target, property) {
+      if (property === "prompt") {
+        return async function*(...args: Parameters<AcpSession["prompt"]>) {
+          let text = args[0];
+          const instructions = firstPrompt ? options.instructions() : "";
+          if (recoverReason !== undefined) {
+            if (typeof text !== "string") {
+              throw new Error("Native recovery requires canonical text input");
+            }
+            const reason = recoverReason;
+            const rawHistory = await options.history();
+            const isSnapshot = !Array.isArray(rawHistory);
+            const events = isSnapshot ? (rawHistory as { events: readonly ManagedRecoveryEvent[] }).events : rawHistory;
+            const snapshotPosition = isSnapshot
+              ? ((rawHistory as { snapshotPosition?: AcpCanonicalPosition | null }).snapshotPosition ?? null)
+              : null;
+            const resolvedBudget = options.budget?.() ?? {
+              budgetTokens: options.maxCharacters === undefined
+                ? DEFAULT_RECOVERY_BUDGET_TOKENS
+                : Math.max(1, Math.floor(options.maxCharacters / 4)),
+              ...(options.maxCharacters === undefined ? {} : { maxCharacters: options.maxCharacters }),
+            };
+            const result = await recoverAcpContext({
+              events: events as readonly AcpRecoveryEvent[],
+              currentRequest: text,
+              reason,
+              threadId: options.threadId?.(),
+              excludeEventIds: options.currentInputIds?.(),
+              platformInstructions: instructions,
+              snapshotPosition,
+              budgetTokens: resolvedBudget.budgetTokens,
+              maxCharacters: resolvedBudget.maxCharacters,
+              summarize: options.summarize,
+              persistCompaction: options.persistCompaction,
+              abortSignal: args[1]?.abortSignal,
+            });
+            await options.onRecovered?.({ reason, result });
+            text = result.prompt;
+            recoverReason = undefined;
+            firstPrompt = false;
+          } else if (instructions && typeof text === "string") {
+            text = `<openma-platform>\n${instructions}\n</openma-platform>\n\n${text}`;
+            firstPrompt = false;
+          } else {
+            firstPrompt = false;
+          }
+          for await (const event of session.prompt(text, args[1])) yield event;
+          completedPrompt = true;
+        };
       }
-      if (platform && typeof text === "string") text = platform + text;
-      firstPrompt = false;
-      for await (const event of session.prompt(text,args[1])) yield event;
-      completedPrompt = true;
-    };
-    const value = Reflect.get(session,property,session);
-    return typeof value === "function" ? value.bind(session) : value;
-  }});
+      const value = Reflect.get(session, property, session);
+      return typeof value === "function" ? value.bind(session) : value;
+    },
+  });
   return {
     session: wrapped,
     async beforeRootPrompt() {
       if (!completedPrompt || await options.state.hasRuntimeState(options.sessionId())) return;
       await session.dispose();
-      session = await options.runtime.start({...options.sessionOptions,resumeAcpSessionId:undefined});
+      session = await options.runtime.start({ ...options.sessionOptions, resumeAcpSessionId: undefined });
       options.nativeReady(wrapped);
-      await options.state.onReady({type:"session.ready",sessionId:options.sessionId(),acpSessionId:session.acpSessionId});
-      recover = true;
+      await options.state.onReady({
+        type: "session.ready",
+        sessionId: options.sessionId(),
+        acpSessionId: session.acpSessionId,
+      });
+      recoverReason = "native-state-missing";
       firstPrompt = true;
     },
   };

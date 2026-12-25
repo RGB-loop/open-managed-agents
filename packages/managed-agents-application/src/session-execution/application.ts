@@ -1,12 +1,12 @@
-import type { Session, SessionStatus } from "../domain/session";
+import type { Session, SessionStatus } from "@open-managed-agents/managed-agents-ports/domain/session";
 import { budgetReachedStopEvents, sessionBudgetExhausted } from "../sessions/budget";
 import type {
   RecordSessionRuntimeEventsCommand,
   RecordSessionRuntimeEventsResult,
   RuntimeProducedSessionEvent,
   SessionRuntimeProjectionApplicationPort,
-} from "./port";
-import type { SessionRuntimeProjectionPersistencePort } from "./projection-persistence";
+} from "@open-managed-agents/managed-agents-ports/session-execution/port";
+import type { SessionRuntimeProjectionPersistencePort } from "@open-managed-agents/managed-agents-ports/session-execution/projection-persistence";
 
 export interface SessionRuntimeProjectionApplicationServiceDependencies {
   workspaceId: string;
@@ -187,7 +187,9 @@ export class SessionRuntimeProjectionApplicationService
     });
     if (projected.type === "not_found") return { type: "not_found" };
     if (projected.type === "execution_fence_lost") {
-      return { type: "execution_fence_lost" };
+      return projected.reason === undefined
+        ? { type: "execution_fence_lost" }
+        : { type: "execution_fence_lost", reason: projected.reason };
     }
     if (projected.type === "event_id_collision") return projected;
     if (projected.type === "revision_conflict") {

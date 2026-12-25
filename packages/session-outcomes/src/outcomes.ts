@@ -46,10 +46,37 @@ export interface SessionOutcomeStarted {
   parentEventId?: string;
 }
 
+export type OutcomeEvidenceKind = "command" | "file" | "trajectory";
+
+export interface OutcomeEvidenceEntry {
+  kind: OutcomeEvidenceKind;
+  target: string;
+  exit_code?: number;
+  summary: string;
+}
+
+export type OutcomeEvidenceCompleteness = "complete" | "partial";
+
+/**
+ * Thrown when the parent session's execution authority (fence/lease) is no
+ * longer current during outcome evaluation. `createSessionOutcomes` lets
+ * this propagate without committing a stale verdict or persisting state.
+ */
+export class OutcomeAuthorityLostError extends Error {
+  override readonly name = "OutcomeAuthorityLostError";
+  readonly code = "OUTCOME_AUTHORITY_LOST";
+
+  constructor(message = "parent execution authority is no longer current") {
+    super(message);
+  }
+}
+
 export interface SessionOutcomeIterationEvaluation {
   result: "satisfied" | "needs_revision" | "failed";
   explanation: string;
   usage?: SessionOutcomeUsage;
+  evidence?: OutcomeEvidenceEntry[];
+  completeness?: OutcomeEvidenceCompleteness;
 }
 
 export interface SessionOutcomeIterationEvaluator<Snapshot = unknown> {
@@ -107,8 +134,10 @@ export interface SessionOutcomeProgressPort {
 }
 
 export interface SessionOutcomeRevisionPort {
-  /** Record the feedback user turn and run the harness again. */
-  revise(input: { iteration: number; feedback: string }): Promise<void>;
+  /** Record the feedback user turn and run the harness again.
+   * Return `"parked"` when the revision turn parked on asynchronous durable
+   * tool dispatch so the supervisor suspends and resumes after tool results arrive. */
+  revise(input: { iteration: number; feedback: string }): Promise<void | "parked">;
 }
 
 export interface SessionOutcomeDependencies<Snapshot = unknown> {
@@ -122,8 +151,10 @@ export interface SessionOutcomeDependencies<Snapshot = unknown> {
 
 export interface SessionOutcomeReport {
   iterations: SessionOutcomeVerdict[];
-  /** null when an abort before an iteration ended the loop silently. */
+  /** null when an abort before an iteration ended the loop silently or a revision parked on durable tools. */
   terminal: SessionOutcomeVerdict | null;
+  /** True when a revision turn parked on asynchronous durable tool execution and will resume later. */
+  parked?: boolean;
 }
 
 export interface SessionOutcomesApplication {
@@ -223,6 +254,9 @@ export function createSessionOutcomes<Snapshot = unknown>(
             ? "max_iterations_reached"
             : evaluation.result;
         } catch (error) {
+          if (error instanceof OutcomeAuthorityLostError) {
+            throw error;
+          }
           const interrupted = isAbort(error, abortSignal);
           result = interrupted ? "interrupted" : "failed";
           explanation = interrupted
@@ -243,10 +277,13 @@ export function createSessionOutcomes<Snapshot = unknown>(
         iteration += 1;
         await dependencies.progress.persist({ outcome, iteration });
         try {
-          await dependencies.revision.revise({
+          const revisionState = await dependencies.revision.revise({
             iteration,
             feedback: outcomeFeedbackText(iteration - 1, explanation),
           });
+          if (revisionState === "parked") {
+            return { iterations, terminal: null, parked: true };
+          }
         } catch (error) {
           if (abortSignal.aborted) throw error;
           const failed = await finish(outcome, {

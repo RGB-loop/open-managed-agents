@@ -114,6 +114,10 @@ export type SettleSessionExecutionResult =
   | { type: "settled"; execution: SessionExecution }
   | { type: "lost" };
 
+export type ReleaseSessionExecutionResult =
+  | { type: "released"; execution: SessionExecution }
+  | { type: "lost" };
+
 export interface SessionExecutionStorePort {
   admit(input: AdmitSessionExecution): Promise<AdmitSessionExecutionResult>;
   claim(input: ClaimSessionExecution): Promise<ClaimSessionExecutionResult>;
@@ -122,6 +126,10 @@ export interface SessionExecutionStorePort {
     renewedAt: string;
     leaseTtlMs: number;
   }): Promise<RenewSessionExecutionResult>;
+  release(input: {
+    fence: SessionExecutionFence;
+    releasedAt: string;
+  }): Promise<ReleaseSessionExecutionResult>;
   settle(input: {
     fence: SessionExecutionFence;
     settledAt: string;
@@ -137,26 +145,6 @@ export interface SessionExecutionStorePort {
     laneId?: string;
     requestedAt: string;
   }): Promise<{ type: "requested" | "idle" }>;
-  /** Remove one queued execution before it is claimed (Backchat queue
-   *  "remove"). An interrupt never cancels queued executions; this is the
-   *  only per-item cancel. */
-  /** Compare-and-cancel: succeeds only while state is `queued`. When the
-   *  item already left the queue, `not_queued.reason` tells the client why
-   *  (already_processing / already_cancelled / already_completed / not_found)
-   *  so an edit race can branch on the HTTP response immediately. */
-  cancelQueued(input: {
-    workspaceId: string;
-    sessionId: string;
-    executionId: string;
-    cancelledAt: string;
-  }): Promise<
-    | { type: "cancelled"; execution: SessionExecution }
-    | {
-        type: "not_queued";
-        reason: "already_processing" | "already_cancelled" | "already_completed" | "not_found" | "held_after_exhausted";
-        execution?: SessionExecution;
-      }
-  >;
   /** Absorb pending input into the current turn under the consumer fence.
    *  Success atomically consumes input; processedAt is not model completion.
    *  not_steerable leaves eligibility/race handling to the existing consumption

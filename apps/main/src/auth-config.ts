@@ -11,6 +11,8 @@ import {
   createCfTenantShardDirectoryService,
 } from "@open-managed-agents/tenant-dbs-store";
 import * as schema from "./db/schema";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
 
 /** Sender used when EMAIL_FROM is unset. Must be on a domain onboarded to
  *  Cloudflare Email Sending for the account that owns the SEND_EMAIL binding. */
@@ -199,8 +201,8 @@ export function createAuth(env: Env) {
  * multi-tenant aware code paths, prefer listMemberships() — this helper
  * only returns the user's first/default tenant.
  */
-export async function getTenantId(db: D1Database, userId: string): Promise<string | null> {
-  const result = await db
+export async function getTenantId(db: SqlClient | D1Database, userId: string): Promise<string | null> {
+  const result = await sqlClientFromD1(db)
     .prepare("SELECT tenantId FROM user WHERE id = ?")
     .bind(userId)
     .first<{ tenantId: string | null }>();
@@ -217,10 +219,10 @@ export async function getTenantId(db: D1Database, userId: string): Promise<strin
  * UI lists don't reshuffle on repeat fetches.
  */
 export async function listMemberships(
-  db: D1Database,
+  db: SqlClient | D1Database,
   userId: string,
 ): Promise<Array<{ id: string; name: string; role: string; created_at: number }>> {
-  const { results } = await db
+  const { results } = await sqlClientFromD1(db)
     .prepare(
       `SELECT t.id AS id, t.name AS name, m.role AS role, m.created_at AS created_at
          FROM membership m
@@ -239,11 +241,11 @@ export async function listMemberships(
  * that a single primary-key lookup is fine.
  */
 export async function hasMembership(
-  db: D1Database,
+  db: SqlClient | D1Database,
   userId: string,
   tenantId: string,
 ): Promise<boolean> {
-  const row = await db
+  const row = await sqlClientFromD1(db)
     .prepare("SELECT 1 AS one FROM membership WHERE user_id = ? AND tenant_id = ? LIMIT 1")
     .bind(userId, tenantId)
     .first<{ one: number }>();
@@ -283,22 +285,13 @@ export async function ensureTenant(
   const existing = await getTenantId(db, userId);
   if (existing) return existing;
 
-  const tenantId = `tn_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-  const now = Math.floor(Date.now() / 1000);
-  // Display name resolution, in priority order:
-  //   1. user.name        (email/password signup with fallback, Google profile)
-  //   2. email local-part (OTP signup, social signups w/o name claim)
-  //   3. literal "User"   (truly empty signup — shouldn't happen, but defensive)
-  // Never produces "'s workspace" — that bug came from blindly substituting
-  // an empty name into the template.
-  const trimmedName = (userName ?? "").trim();
-  const emailPrefix = (userEmail ?? "").split("@")[0]?.trim() ?? "";
-  const display = trimmedName || emailPrefix || "User";
-  const tenantName = `${display}'s workspace`;
-  await db
-    .prepare("INSERT INTO tenant (id, name, createdAt, updatedAt) VALUES (?, ?, ?, ?)")
-    .bind(tenantId, tenantName, now, now)
-    .run();
+  const firstMembership = () =>
+    db
+      .prepare(
+        "SELECT tenant_id, role FROM membership WHERE user_id = ? ORDER BY created_at ASC, tenant_id ASC LIMIT 1",
+      )
+      .bind(userId)
+      .first<{ tenant_id: string; role: string }>();
 
   // Shard assignment.
   //
@@ -316,33 +309,132 @@ export async function ensureTenant(
   const envBag = env as unknown as Record<string, unknown>;
   const isSingleD1 = !envBag.AUTH_DB_01;
   const controlPlaneDb = env.ROUTER_DB ?? env.MAIN_DB;
+  const sameControlPlaneDb = !env.ROUTER_DB || env.ROUTER_DB === env.MAIN_DB;
   const tenantShardDirectory = createCfTenantShardDirectoryService({ controlPlaneDb });
-  let bindingName: string;
-  if (isSingleD1) {
-    bindingName = "MAIN_DB";
-    await tenantShardDirectory.assign({ tenantId, bindingName });
-  } else {
+
+  const ensureShardAssigned = async (tenantId: string): Promise<void> => {
+    const existingShard = await tenantShardDirectory.get(tenantId);
+    if (existingShard) return;
+
+    const nowMs = Date.now();
+    if (isSingleD1) {
+      await tenantShardDirectory.assign({ tenantId, bindingName: "MAIN_DB" });
+      return;
+    }
+
     const shardPool = createCfShardPoolService({ controlPlaneDb });
     const pick = await shardPool.pickShardForNewTenant();
-    bindingName = pick?.bindingName ?? "AUTH_DB_00";
-    await tenantShardDirectory.assign({ tenantId, bindingName });
-    await shardPool.incrementTenantCount(bindingName);
+    const bindingName = pick?.bindingName ?? "AUTH_DB_00";
+    // Only the caller whose INSERT OR IGNORE wins the tenant_shard PK may
+    // increment shard_pool.tenant_count, preventing double-counting under races.
+    const inserted = await controlPlaneDb
+      .prepare(
+        "INSERT OR IGNORE INTO tenant_shard (tenant_id, binding_name, created_at) VALUES (?, ?, ?)",
+      )
+      .bind(tenantId, bindingName, nowMs)
+      .run();
+    if ((inserted.meta?.changes ?? 0) > 0) {
+      await shardPool.incrementTenantCount(bindingName);
+    }
+  };
+
+  // If the user already has a membership (e.g. accepted an invitation before
+  // user.tenantId was populated, or a racing multi-shard caller already
+  // committed the membership row), ensure shard routing lands BEFORE exposing
+  // user.tenantId so subsequent requests never miss tenant_shard.
+  const existingMembership = await firstMembership();
+  if (existingMembership) {
+    await ensureShardAssigned(existingMembership.tenant_id);
+    await db
+      .prepare('UPDATE "user" SET tenantId = ?, role = ? WHERE id = ? AND tenantId IS NULL')
+      .bind(existingMembership.tenant_id, existingMembership.role, userId)
+      .run();
+    return (await getTenantId(db, userId)) ?? existingMembership.tenant_id;
   }
 
+  const tenantId = `tn_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const now = Math.floor(Date.now() / 1000);
+  const nowMs = Date.now();
+  // Display name resolution, in priority order:
+  //   1. user.name        (email/password signup with fallback, Google profile)
+  //   2. email local-part (OTP signup, social signups w/o name claim)
+  //   3. literal "User"   (truly empty signup — shouldn't happen, but defensive)
+  // Never produces "'s workspace" — that bug came from blindly substituting
+  // an empty name into the template.
+  const trimmedName = (userName ?? "").trim();
+  const emailPrefix = (userEmail ?? "").split("@")[0]?.trim() ?? "";
+  const display = trimmedName || emailPrefix || "User";
+  const tenantName = `${display}'s workspace`;
+
+  // Atomically create at most one default workspace for this user. D1 runs
+  // db.batch() inside a single serialized SQLite transaction: if another caller
+  // already created a membership or populated user.tenantId, the conditional
+  // INSERT writes 0 rows and dependent statements no-op; if a later statement
+  // fails, the entire batch rolls back with no orphan tenant or shard row.
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO tenant (id, name, createdAt, updatedAt)
+         SELECT ?, ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM membership WHERE user_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM "user" WHERE id = ? AND tenantId IS NOT NULL)`,
+      )
+      .bind(tenantId, tenantName, now, now, userId, userId),
+    db
+      .prepare(
+        `INSERT INTO membership (user_id, tenant_id, role, created_at)
+         SELECT ?, id, 'owner', ?
+         FROM tenant
+         WHERE id = ?`,
+      )
+      .bind(userId, now, tenantId),
+  ];
+
+  if (isSingleD1 && sameControlPlaneDb) {
+    // Single-D1: tenant_shard and user.tenantId commit in the same transaction.
+    statements.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO tenant_shard (tenant_id, binding_name, created_at)
+           SELECT id, 'MAIN_DB', ?
+           FROM tenant
+           WHERE id = ?`,
+        )
+        .bind(nowMs, tenantId),
+      db
+        .prepare(
+          `UPDATE "user"
+           SET tenantId = ?, role = 'owner'
+           WHERE id = ?
+             AND tenantId IS NULL
+             AND EXISTS (SELECT 1 FROM tenant WHERE id = ?)`,
+        )
+        .bind(tenantId, userId, tenantId),
+    );
+  }
+
+  await db.batch(statements);
+
+  const settledTenantId = await getTenantId(db, userId);
+  if (settledTenantId) {
+    if (!isSingleD1 || !sameControlPlaneDb) {
+      await ensureShardAssigned(settledTenantId);
+    }
+    return settledTenantId;
+  }
+
+  const winningMembership = await firstMembership();
+  if (!winningMembership) {
+    throw new Error("Workspace provisioning did not create a membership");
+  }
+
+  // In multi-shard mode (or when a concurrent membership won the race while
+  // user.tenantId was still NULL), assign the shard BEFORE publishing
+  // user.tenantId so auth middleware never routes ahead of tenant_shard.
+  await ensureShardAssigned(winningMembership.tenant_id);
   await db
-    .prepare("UPDATE user SET tenantId = ?, role = ? WHERE id = ? AND tenantId IS NULL")
-    .bind(tenantId, "owner", userId)
+    .prepare('UPDATE "user" SET tenantId = ?, role = ? WHERE id = ? AND tenantId IS NULL')
+    .bind(winningMembership.tenant_id, winningMembership.role, userId)
     .run();
-  // Write the membership row too. INSERT OR IGNORE so a concurrent caller
-  // that lost the tenantId race doesn't double-insert.
-  await db
-    .prepare(
-      "INSERT OR IGNORE INTO membership (user_id, tenant_id, role, created_at) VALUES (?, ?, 'owner', ?)",
-    )
-    .bind(userId, tenantId, now)
-    .run();
-  // Re-read in case a concurrent caller won the race — UPDATE's WHERE clause
-  // ensures we never overwrite an existing tenantId with our orphan.
-  const final = await getTenantId(db, userId);
-  return final ?? tenantId;
+  return (await getTenantId(db, userId)) ?? winningMembership.tenant_id;
 }

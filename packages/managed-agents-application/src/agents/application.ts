@@ -27,12 +27,14 @@ import type { AgentStore } from "@open-managed-agents/agent-store";
 import type {
   AgentMultiagent,
   AgentMultiagentInput,
-} from "../domain/agent-definition";
+} from "@open-managed-agents/managed-agents-ports/domain/agent-definition";
 import {
   resolveAgentSkills,
   resolveAgentTools,
 } from "./definition-resolution";
 import { mergeMultiagent } from "./multiagent-merge";
+import { validateAgentMcpServerHeaders } from "@open-managed-agents/domain/mcp";
+import { validateAgentWebToolDomainConfigs } from "@open-managed-agents/domain/networking";
 import {
   validateAcpStoredToolPermissions,
   validateAcpToolPermissionInput,
@@ -356,7 +358,7 @@ function validateMetadata(metadata: Record<string, string>): string | null {
 }
 
 function validateMcpConfiguration(
-  mcpServers: Array<{ name: string }>,
+  mcpServers: Array<{ name: string; type: "url" | "stdio"; headers?: Record<string, string> }>,
   tools: Array<{ type: string; mcpServerName?: string }>,
 ): string | null {
   if (mcpServers.length > 20) {
@@ -368,6 +370,10 @@ function validateMcpConfiguration(
       return "Agent MCP server names must be unique";
     }
     serverNames.add(server.name);
+  }
+  const invalidHeaders = validateAgentMcpServerHeaders(mcpServers);
+  if (invalidHeaders !== null) {
+    return invalidHeaders.message;
   }
   const referencedNames = new Set(
     tools.flatMap((tool) =>
@@ -491,6 +497,12 @@ export class AgentsApplicationService implements AgentsApplicationPort {
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
     }
+    const invalidWebToolDomains = validateAgentWebToolDomainConfigs(
+      command.tools ?? [],
+    );
+    if (invalidWebToolDomains !== null) {
+      return { type: "invalid_request", message: invalidWebToolDomains };
+    }
     let normalizedModel = normalizeModel(command.model);
     normalizedModel = applyOpenAiModelMaxTokens(normalizedModel, command.openma);
     const invalidModel = validateAgentModelCapacity(normalizedModel);
@@ -605,6 +617,12 @@ export class AgentsApplicationService implements AgentsApplicationPort {
       : validateAcpToolPermissionInput(nextHarness, command.tools ?? []);
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
+    }
+    const invalidWebToolDomains = command.tools === undefined
+      ? null
+      : validateAgentWebToolDomainConfigs(command.tools ?? []);
+    if (invalidWebToolDomains !== null) {
+      return { type: "invalid_request", message: invalidWebToolDomains };
     }
     const resolvedMultiagent =
       command.multiagent === undefined

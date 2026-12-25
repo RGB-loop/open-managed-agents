@@ -2,8 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { Parser } from "tar";
 import type { BlobStore } from "@open-managed-agents/blob-store";
-import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootOf, type SandboxExecutor } from "@open-managed-agents/sandbox";
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  ENVIRONMENT_PACKAGES_ROOT,
+  PLATFORM_ROOT,
+  workspaceRootOf,
+  type SandboxExecutor,
+} from "@open-managed-agents/sandbox";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
+import { parseToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type {
   RuntimeResourceFence,
@@ -22,6 +29,13 @@ const ROOT_KEY = "openma.workspace.root.v1";
 const STATE_KEY = "openma.workspace.harness-state-key.v1";
 const STATE_HASH = "openma.workspace.harness-state-hash.v1";
 const HARNESS_STATE_ROOT = `${PLATFORM_ROOT}/harness-state`;
+/** Optional third archive with platform-managed Environment language packages
+ * kept under {@link PACKAGES_ROOT} (`/oma/packages`), outside the workspace so
+ * non-`/workspace` image WORKDIRs (e.g. `/app`) keep installed venvs/tools
+ * across restores without polluting the task tree (ADR 0016). */
+const PACKAGES_KEY = "openma.workspace.packages-key.v1";
+const PACKAGES_HASH = "openma.workspace.packages-hash.v1";
+const PACKAGES_ROOT = ENVIRONMENT_PACKAGES_ROOT;
 const PREFIX = "managed-session-workspace-checkpoints";
 const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const SIZE_BEGIN = "__OPENMA_WS_SIZE_BEGIN__";
@@ -31,15 +45,26 @@ function digest(bytes: Uint8Array): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
+const ALLOWED_ARCHIVE_ENTRY_TYPES = new Set<string>([
+  "Directory",
+  "File",
+  "OldFile",
+  "ContiguousFile",
+  "SymbolicLink",
+  "Link",
+  "FIFO",
+]);
+
 /** Validate the effective (PAX/GNU-long-name-aware) entries before either
  * uploading or extracting. Symlinks may point anywhere (a venv links to
  * /usr/bin/python3); what is refused is any later entry whose path passes
  * *through* a symlink, which is how archives escape the extraction root.
  * Hardlinks must name an earlier in-archive path. */
-async function validateWorkspaceArchive(bytes: Uint8Array): Promise<void> {
+export async function validateWorkspaceArchive(bytes: Uint8Array): Promise<void> {
   // Checkpoints are produced with `tar -cf`, never compressed. Do not let a
   // hostile compressed archive expand without an uncompressed size bound.
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) throw new Error("Unsafe workspace archive: compressed input");
+  if (bytes.byteLength === 0) throw new Error("Unsafe workspace archive: empty archive");
   const normalize = (name: string): string | null => {
     const trimmed = name.replace(/^(\.\/)+/u, "").replace(/\/+$/u, "");
     if (trimmed === "" || trimmed === ".") return "";
@@ -48,42 +73,41 @@ async function validateWorkspaceArchive(bytes: Uint8Array): Promise<void> {
     if (parts.some((part) => part === ".." || part === "")) return null;
     return parts.filter((part) => part !== ".").join("/");
   };
-  await new Promise<void>((resolve, reject) => {
-    let invalid: Error | null = null;
-    let entries = 0;
-    const symlinks = new Set<string>();
-    const throughSymlink = (path: string): boolean => {
-      const parts = path.split("/");
-      for (let i = 1; i <= parts.length; i++) if (symlinks.has(parts.slice(0, i).join("/"))) return true;
-      return false;
-    };
-    const fail = (reason: string) => { invalid ??= new Error(`Unsafe workspace archive: ${reason}`); };
-    const parser = new Parser({ strict: true, maxMetaEntrySize: 1024 * 1024,
-      onReadEntry: (entry) => {
-        if (++entries > 100_000) fail("too many entries");
-        const name = normalize(entry.path);
-        if (name === null) fail("invalid path");
-        else if (!["Directory", "File", "OldFile", "ContiguousFile", "SymbolicLink", "Link", "FIFO"].includes(entry.type)) {
-          fail("unsupported entry type");
-        } else if (name !== "" && throughSymlink(name)) {
-          // Includes re-declaring a symlink path as a file or directory.
-          fail("entry passes through a symlink");
-        } else if (entry.type === "SymbolicLink") {
-          if (!entry.linkpath || entry.linkpath.includes("\0")) fail("invalid symlink");
-          else if (name === "") fail("symlink replaces the workspace root");
-          else symlinks.add(name);
-        } else if (entry.type === "Link") {
-          const target = normalize(entry.linkpath ?? "");
-          if (target === null || target === "" || throughSymlink(target)) fail("hardlink escapes the archive root");
-        }
-        entry.resume();
-      },
-    });
-    parser.once("error", reject);
-    parser.once("end", () => invalid === null && entries > 0
-      ? resolve() : reject(invalid ?? new Error("Unsafe workspace archive: empty archive")));
-    parser.end(Buffer.from(bytes));
-  });
+  let entries = 0;
+  const symlinks = new Set<string>();
+  const throughSymlink = (path: string): boolean => {
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) if (symlinks.has(parts.slice(0, i).join("/"))) return true;
+    return false;
+  };
+  const fail = (reason: string): never => {
+    throw new Error(`Unsafe workspace archive: ${reason}`);
+  };
+  const parser = new Parser({ strict: true, maxMetaEntrySize: 1024 * 1024 });
+  parser.push(bytes);
+  parser.end();
+  for (let event = parser.next(); event !== undefined; event = parser.next()) {
+    if (event.type === "end") break;
+    if (event.type !== "entry") continue;
+    const { entry } = event;
+    if (++entries > 100_000) fail("too many entries");
+    const name = normalize(entry.path);
+    if (name === null) fail("invalid path");
+    else if (!ALLOWED_ARCHIVE_ENTRY_TYPES.has(entry.type)) {
+      fail("unsupported entry type");
+    } else if (name !== "" && throughSymlink(name)) {
+      // Includes re-declaring a symlink path as a file or directory.
+      fail("entry passes through a symlink");
+    } else if (entry.type === "SymbolicLink") {
+      if (!entry.linkpath || entry.linkpath.includes("\0")) fail("invalid symlink");
+      else if (name === "") fail("symlink replaces the workspace root");
+      else symlinks.add(name);
+    } else if (entry.type === "Link") {
+      const target = normalize(entry.linkpath ?? "");
+      if (target === null || target === "" || throughSymlink(target)) fail("hardlink escapes the archive root");
+    }
+  }
+  if (entries === 0) fail("empty archive");
 }
 
 async function readBoundedArchive(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<Uint8Array> {
@@ -158,6 +182,16 @@ function stateArchive(candidate: { id: string; metadata?: CandidateMetadata }, s
   return { key, hash };
 }
 
+function packagesArchive(candidate: { id: string; metadata?: CandidateMetadata }, scope: RuntimeResourceScope): { key: string; hash: string } | null {
+  const key = candidate.metadata?.[PACKAGES_KEY];
+  const hash = candidate.metadata?.[PACKAGES_HASH];
+  if (key === undefined && hash === undefined) return null;
+  if (key !== `${prefix(scope)}${candidate.id}.packages.tar` || typeof hash !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(hash)) {
+    throw new Error("Workspace checkpoint has an invalid environment packages archive");
+  }
+  return { key, hash };
+}
+
 function failed(command: string): boolean {
   // SandboxExecutor adapters append an exit marker only on nonzero exit.
   // LocalSubprocess uses `[exit exit=2]` (or `[exit signal=SIGTERM]`),
@@ -188,6 +222,7 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     if (input.activeCheckpoint !== null) {
       archiveKey(input.activeCheckpoint, input.scope);
       stateArchive(input.activeCheckpoint, input.scope);
+      packagesArchive(input.activeCheckpoint, input.scope);
       assertSameRoot(input.activeCheckpoint.metadata, root);
       this.active.set(bindingId, input.activeCheckpoint);
     }
@@ -205,10 +240,13 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     assertSameRoot(candidate.metadata, root);
     const key = archiveKey(candidate, input.scope);
     const state = stateArchive(candidate, input.scope);
+    const packages = packagesArchive(candidate, input.scope);
     const bytes = await this.download(key, candidate.contentHash, candidate.id, input.signal);
     const stateBytes = state === null ? null : await this.download(state.key, state.hash, candidate.id, input.signal);
+    const packagesBytes = packages === null ? null : await this.download(packages.key, packages.hash, candidate.id, input.signal);
     await this.extract(bytes, root, input.signal);
     if (stateBytes !== null) await this.extract(stateBytes, HARNESS_STATE_ROOT, input.signal);
+    if (packagesBytes !== null) await this.extract(packagesBytes, PACKAGES_ROOT, input.signal);
   }
 
   private async download(key: string, contentHash: string, id: string, signal: AbortSignal): Promise<Uint8Array> {
@@ -258,7 +296,7 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     let archived = false;
     const temp = `/var/tmp/openma-workspace-${randomUUID()}.tar`;
     try {
-      const result = await this.sandbox.exec(`tar -C '${directory}' -cf '${temp}' .`, 120_000);
+      const result = await this.sandbox.exec(`tar -C '${directory}' -cf '${temp}' --exclude='./.oma-egress' .`, 120_000);
       if (failed(result)) throw new Error(`Workspace checkpoint archive failed: ${result.slice(0, 200)}`);
       const sizeOutput = await this.sandbox.exec(
         `printf '${SIZE_BEGIN}'; wc -c < '${temp}'; printf '${SIZE_END}'`, 5_000,
@@ -292,18 +330,21 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     const root = await this.root();
     checkpointRoot({ [ROOT_KEY]: root });
     // Probe first so the workspace archive stays the last sandbox call when
-    // there is no harness state (the common case).
+    // there is no harness state or platform packages (the common case).
     const hasState = await this.present(HARNESS_STATE_ROOT);
-    const bytes = await this.archive(root, hasState);
-    const stateBytes = hasState ? await this.archive(HARNESS_STATE_ROOT, false) : null;
+    const hasPackages = await this.present(PACKAGES_ROOT);
+    const bytes = await this.archive(root, hasState || hasPackages);
+    const stateBytes = hasState ? await this.archive(HARNESS_STATE_ROOT, hasPackages) : null;
+    const packagesBytes = hasPackages ? await this.archive(PACKAGES_ROOT, false) : null;
     input.signal.throwIfAborted();
     await validateWorkspaceArchive(bytes);
     if (stateBytes !== null) await validateWorkspaceArchive(stateBytes);
+    if (packagesBytes !== null) await validateWorkspaceArchive(packagesBytes);
     const id = `wsc_${randomUUID()}`;
     const key = `${prefix(input.scope)}${id}.tar`;
     const metadata: Record<string, string> = { [KEY]: key, [ROOT_KEY]: root };
     if (stateBytes !== null) {
-      // Upload state first: the candidate only references blobs that exist.
+      // Upload auxiliary platform archives first: the candidate only references blobs that exist.
       const stateKey = `${prefix(input.scope)}${id}.state.tar`;
       const storedState = await this.blobs.put(stateKey, stateBytes, {
         precondition: { type: "ifNoneMatch", value: "*" },
@@ -312,6 +353,16 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
       if (storedState === null) throw new Error("Workspace checkpoint archive key already exists");
       metadata[STATE_KEY] = stateKey;
       metadata[STATE_HASH] = digest(stateBytes);
+    }
+    if (packagesBytes !== null) {
+      const packagesKey = `${prefix(input.scope)}${id}.packages.tar`;
+      const storedPackages = await this.blobs.put(packagesKey, packagesBytes, {
+        precondition: { type: "ifNoneMatch", value: "*" },
+        httpMetadata: { contentType: "application/x-tar" },
+      });
+      if (storedPackages === null) throw new Error("Workspace checkpoint archive key already exists");
+      metadata[PACKAGES_KEY] = packagesKey;
+      metadata[PACKAGES_HASH] = digest(packagesBytes);
     }
     const stored = await this.blobs.put(key, bytes, {
       precondition: { type: "ifNoneMatch", value: "*" },
@@ -398,24 +449,31 @@ export class NodeManagedWorkspaceCheckpoints {
     const now = this.nowMs();
     archiveKey(candidate, { ...fence, environmentId: "", workId: fence.executionId });
     if (!/^sha256:[a-f0-9]{64}$/u.test(candidate.contentHash)) throw new Error("Invalid workspace checkpoint hash");
-    const current = `workspace_id = ? AND id = ? AND session_id = ? AND state = 'running'
+    const toolClaim = parseToolRequestSandboxTokenRef(fence);
+    const fenceTable = toolClaim !== null ? "managed_tool_requests" : "managed_session_executions";
+    const current = toolClaim !== null
+      ? `workspace_id = ? AND id = ? AND session_id = ? AND state = 'claimed'
+      AND attempt_id = ? AND owner_id = ? AND generation = ? AND lease_expires_at_ms > ?`
+      : `workspace_id = ? AND id = ? AND session_id = ? AND state = 'running'
       AND attempt_id = ? AND owner_id = ? AND generation = ? AND lease_expires_at_ms > ?`;
-    const args = [fence.workspaceId, fence.executionId, fence.sessionId, fence.attemptId, fence.ownerId, fence.generation, now];
-    // batch() is an atomic transaction. Touching the execution row first
+    const args = toolClaim !== null
+      ? [toolClaim.workspaceId, toolClaim.requestId, toolClaim.sessionId, toolClaim.attemptId, toolClaim.ownerId, toolClaim.generation, now]
+      : [fence.workspaceId, fence.executionId, fence.sessionId, fence.attemptId, fence.ownerId, fence.generation, now];
+    // batch() is an atomic transaction. Touching the execution/tool row first
     // acquires its write lock, serializing publication with claim/settle.
     const results = await this.deps.sql.batch([
-      this.deps.sql.prepare(`UPDATE managed_session_executions SET revision = revision + 1 WHERE ${current}`).bind(...args),
+      this.deps.sql.prepare(`UPDATE ${fenceTable} SET revision = revision + 1 WHERE ${current}`).bind(...args),
       this.deps.sql.prepare(`INSERT INTO managed_session_workspace_checkpoints
         (workspace_id, session_id, candidate_id, candidate_json, published_at_ms, revision)
         SELECT ?, ?, NULL, NULL, NULL, 0 WHERE EXISTS
-          (SELECT 1 FROM managed_session_executions WHERE ${current})
+          (SELECT 1 FROM ${fenceTable} WHERE ${current})
         ON CONFLICT (workspace_id, session_id) DO NOTHING`)
         .bind(fence.workspaceId, fence.sessionId, ...args),
       this.deps.sql.prepare(`UPDATE managed_session_workspace_checkpoints
         SET candidate_id = ?, candidate_json = ?, published_at_ms = ?, revision = revision + 1
         WHERE workspace_id = ? AND session_id = ?
           AND ((? = 1 AND candidate_id IS NULL) OR candidate_id = ?)
-          AND EXISTS (SELECT 1 FROM managed_session_executions WHERE ${current})`)
+          AND EXISTS (SELECT 1 FROM ${fenceTable} WHERE ${current})`)
         .bind(candidate.id, JSON.stringify(candidate), now,
           fence.workspaceId, fence.sessionId, expectedId === null ? 1 : 0, expectedId, ...args),
     ]);

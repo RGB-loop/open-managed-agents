@@ -1,8 +1,9 @@
 import { OpenAIAgentsProtocolError, type OpenAIAgentsOperationRequest, type OpenAIAgentsOperationResponse } from "@open-managed-agents/openai-agents-api";
+import { validatePlainEnvironmentVars } from "@open-managed-agents/managed-agents-application";
 import type { AgentView } from "@open-managed-agents/managed-agents-application/ports/agents";
 import type { VaultView } from "@open-managed-agents/managed-agents-application/ports/vaults";
 import type { ResourceDependencies, ResourceObject } from "./resource-types";
-import { agentCompatibility, agentResource, coreName, credentialResource, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, toCredentialAuth, toCredentialRotation } from "./resource-mappers";
+import { agentCompatibility, agentResource, coreName, credentialResource, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, toCredentialAuth, toCredentialRotation, validateOpenAiMcpConfiguration } from "./resource-mappers";
 import { decodeResourceMetadata, encodeResourceMetadata, hintedName, nameHint } from "./resource-metadata";
 
 export { toCoreAgentConfig, toCoreEnvironmentConfig, resolvedAgent, templateResource } from "./resource-mappers";
@@ -43,9 +44,18 @@ async function allPages<T>(fetch: (cursor?: string) => Promise<{ values: T[]; cu
   return items;
 }
 
-function page(items: ResourceObject[], query: OpenAIAgentsOperationRequest["query"], statuses?: Map<string, string>): ResourceObject {
+function page(
+  items: ResourceObject[],
+  query: OpenAIAgentsOperationRequest["query"],
+  statuses?: Map<string, string>,
+  createdAtMs?: Map<string, number>,
+): ResourceObject {
   const direction = query.order === "asc" ? 1 : -1;
-  const sorted = [...items].sort((a, b) => direction * (a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+  const createdOrder = (item: ResourceObject): number => {
+    const ms = createdAtMs?.get(item.id);
+    return ms !== undefined && Number.isFinite(ms) ? ms : Number(item.created_at) * 1000;
+  };
+  const sorted = [...items].sort((a, b) => direction * (createdOrder(a) - createdOrder(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
   const anchor = query.after == null ? -1 : sorted.findIndex(item => item.id === query.after);
   if (query.after != null && anchor < 0) throw new OpenAIAgentsProtocolError(400, "The after cursor does not belong to this resource collection", "after");
   const filters = query.status == null ? null : Array.isArray(query.status) ? query.status : [query.status];
@@ -75,8 +85,18 @@ export function decodeInline(data: unknown): Uint8Array {
   return Uint8Array.from(atob(data), c => c.charCodeAt(0));
 }
 
+function validateEnvironmentEnv(env: unknown, param: string): void {
+  if (env === undefined || env === null) return;
+  if (typeof env !== "object" || Array.isArray(env)) {
+    throw new OpenAIAgentsProtocolError(400, `${param} must be a map of strings`, param);
+  }
+  const error = validatePlainEnvironmentVars(env as Record<string, string>, param);
+  if (error !== null) throw new OpenAIAgentsProtocolError(400, error, param);
+}
+
 function templateInputs(input: ResourceObject): ResourceObject {
   const next = structuredClone(input);
+  validateEnvironmentEnv(next.env, "env");
   for (const file of next.files ?? []) {
     workspacePath(file.path);
     if (file.type === "inline") decodeInline(file.data);
@@ -115,7 +135,16 @@ export function createResourcesHandler(deps: ResourceDependencies) {
     const fields = decodeResourceMetadata(core.environment.metadata, "environment_template").fields ?? {};
     if (fields.session_runtime === true) throw new OpenAIAgentsProtocolError(404, "Environment template not found");
     const extra: ResourceObject = fields.sealed ? JSON.parse(await deps.secrets.open(fields.sealed)) : {};
-    return { environment: core.environment, input: { ...extra, ...nativeTemplateInputs(core.environment, fields) } };
+    const inheritedEnv = extra.env ?? core.environment.openma?.env;
+    const resolved: ResourceObject = {
+      ...extra,
+      ...(inheritedEnv !== undefined && { env: inheritedEnv }),
+      ...nativeTemplateInputs(core.environment, fields),
+    };
+    return {
+      environment: core.environment,
+      input: resolved,
+    };
   };
   const getTemplate = async (id: string): Promise<ResourceObject> => {
     const { environment, input } = await getTemplateConfiguration(id);
@@ -130,9 +159,23 @@ export function createResourcesHandler(deps: ResourceDependencies) {
     });
   };
   const resolveEnvironmentConfiguration = async (input: ResourceObject): Promise<ResourceObject> => {
-    if (input.type !== "openai_hosted" || !input.environment_template_id) return structuredClone(input);
+    if (input.type !== "openai_hosted") return structuredClone(input);
+    validateEnvironmentEnv(input.env, "environment.env");
+    if (!input.environment_template_id) return structuredClone(input);
     const { input: base } = await getTemplateConfiguration(input.environment_template_id);
-    const next = templateInputs({ ...base, ...input });
+    const mergedEnv = Object.hasOwn(input, "env")
+      ? input.env === null
+        ? null
+        : { ...(base.env ?? {}), ...(input.env ?? {}) }
+      : base.env !== undefined
+        ? { ...base.env }
+        : undefined;
+    const next = templateInputs({
+      ...base,
+      ...input,
+      ...(mergedEnv !== undefined && { env: mergedEnv }),
+    });
+    validateEnvironmentEnv(next.env, "environment.env");
     if ("network" in input && base.network?.access !== undefined && base.network.access !== "enabled") {
       const access = input.network?.access ?? "enabled";
       const allowed = base.network.allowed_domains ?? [];
@@ -153,6 +196,7 @@ export function createResourcesHandler(deps: ResourceDependencies) {
     switch (operation) {
       case "agents.create": {
         const config = resolvedAgent(input);
+        validateOpenAiMcpConfiguration(config);
         const command = toCoreAgentConfig(config);
         const created = result(await deps.agents.createAgent({
           ...command,
@@ -166,6 +210,7 @@ export function createResourcesHandler(deps: ResourceDependencies) {
         const core = await retrieveAgent(agentId);
         const current = agentResource(core);
         const config = resolvedAgent({ ...current, ...input });
+        validateOpenAiMcpConfiguration(config);
         const command = toCoreAgentConfig(config);
         const metadata = Object.fromEntries([
           ...Object.keys(core.metadata)
@@ -189,7 +234,15 @@ export function createResourcesHandler(deps: ResourceDependencies) {
           if (listed.type !== "page") throw new Error("Invalid agent page");
           return { values: listed.page.agents, cursor: listed.page.nextCursor };
         });
-        return { body: page(agents.filter(agent => !isInlineSessionAgent(agent)).map(agentResource), query) };
+        const visible = agents.filter(agent => !isInlineSessionAgent(agent));
+        return {
+          body: page(
+            visible.map(agentResource),
+            query,
+            undefined,
+            new Map(visible.map(agent => [agent.id, Date.parse(agent.createdAt)])),
+          ),
+        };
       }
       case "agents.delete": {
         await retrieveAgent(agentId);
@@ -214,7 +267,14 @@ export function createResourcesHandler(deps: ResourceDependencies) {
           if (listed.type !== "page") throw new Error("Invalid vault page");
           return { values: listed.page.vaults, cursor: listed.page.nextCursor };
         });
-        return { body: page(await Promise.all(vaults.map(vaultWire)), query, new Map(vaults.map(vault => [vault.id, vault.archivedAt === null ? "active" : "archived"]))) };
+        return {
+          body: page(
+            await Promise.all(vaults.map(vaultWire)),
+            query,
+            new Map(vaults.map(vault => [vault.id, vault.archivedAt === null ? "active" : "archived"])),
+            new Map(vaults.map(vault => [vault.id, Date.parse(vault.createdAt)])),
+          ),
+        };
       }
       case "vaults.delete": {
         result(await deps.vaults.retrieveVault({ vaultId }));
@@ -242,7 +302,14 @@ export function createResourcesHandler(deps: ResourceDependencies) {
       }
       case "vaults.credentials.list": {
         const credentials = (await credentialRows(vaultId)).filter(isMcpCredential);
-        return { body: page(await Promise.all(credentials.map(credentialWire)), query, new Map(credentials.map(credential => [credential.id, credential.archivedAt === null ? "active" : "archived"]))) };
+        return {
+          body: page(
+            await Promise.all(credentials.map(credentialWire)),
+            query,
+            new Map(credentials.map(credential => [credential.id, credential.archivedAt === null ? "active" : "archived"])),
+            new Map(credentials.map(credential => [credential.id, Date.parse(credential.createdAt)])),
+          ),
+        };
       }
       case "vaults.credentials.delete": {
         result(await deps.credentials.deleteCredential({ vaultId, credentialId }));
@@ -272,10 +339,14 @@ export function createResourcesHandler(deps: ResourceDependencies) {
           return { values: listed.page.environments, cursor: listed.page.nextCursor };
         });
         const live: ResourceObject[] = [];
+        const createdAtMs = new Map<string, number>();
         for (const environment of stored) {
-          if (environment.config.type === "cloud" && decodeResourceMetadata(environment.metadata, "environment_template").fields?.session_runtime !== true) live.push(await getTemplate(environment.id));
+          if (environment.config.type === "cloud" && decodeResourceMetadata(environment.metadata, "environment_template").fields?.session_runtime !== true) {
+            live.push(await getTemplate(environment.id));
+            createdAtMs.set(environment.id, Date.parse(environment.createdAt));
+          }
         }
-        return { body: page(live, query) };
+        return { body: page(live, query, undefined, createdAtMs) };
       }
       case "environments.templates.delete": {
         await getTemplate(templateId);

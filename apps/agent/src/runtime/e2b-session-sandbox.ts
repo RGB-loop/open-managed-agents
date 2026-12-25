@@ -16,12 +16,14 @@ import { log, logError } from "@open-managed-agents/shared";
 //     credentials never enter the sandbox. The token does not expire on its
 //     own (it dies with the attempt), so egress is re-attached only when the
 //     attempt changes (execution) or after a revoke;
-//   - storage is one deployment choice (storageConfig): both bucket parent
-//     keys configured → native rclone mounts for Memory and outputs over
-//     prefix-scoped temporary credentials (renewed by the runtime's interval
-//     sync); neither → createSyncStorage copies Memory in and out (over the
+//   - storage is one deployment choice (storageConfig): when
+//     OMA_STORAGE_GATEWAY_ENDPOINT is configured → native rclone-oma FUSE
+//     mounts for Memory and outputs over the control plane's File API
+//     authenticated by the attempt's unified sandbox token (oma_sbx_);
+//     otherwise → createSyncStorage copies Memory in and out (over the
 //     MEMORY_BUCKET projection prefixes) and uploads /mnt/session/outputs into
-//     FILES_BUCKET at turn end; exactly one → configuration error;
+//     FILES_BUCKET at turn end. No R2 or S3 credentials ever enter an E2B
+//     sandbox;
 //   - E2B_MAX_LIFETIME_MS (required, the account plan's continuous-run cap)
 //     becomes the adapter's maxLifetimeMs; the shared runtime refreshes the
 //     sandbox before it (design §0.0 rule 11).
@@ -36,17 +38,15 @@ import type {
 } from "@open-managed-agents/sandbox";
 import type { RuntimeResourceScope, SessionOutputBinding } from "@open-managed-agents/runtime-resource-contract";
 import { createSandboxPorts, placeholderSubstitutions, sessionEgressPolicy, type SandboxOutputSinkPort, type SandboxVendorPort, type SessionNetworking } from "@open-managed-agents/sandbox-port-kit";
-import { createR2TemporaryCredentials } from "@open-managed-agents/sandbox-port-kit/object-storage";
-import { createE2BV2Adapter, E2B_MANAGED_SYNC_SETUP, E2B_SANDBOX_SETUP, type E2BObjectStorageOptions, type E2BV2Module } from "@open-managed-agents/sandbox-adapter-e2b/v2";
+import { createE2BV2Adapter, E2B_MANAGED_SYNC_SETUP, E2B_OMA_SANDBOX_SETUP, type E2BObjectStorageOptions, type E2BV2Module } from "@open-managed-agents/sandbox-adapter-e2b/v2";
 import type { E2BSandboxExecutor } from "@open-managed-agents/sandbox-adapter-e2b";
 import { EGRESS_RELAY_PATH } from "@open-managed-agents/managed-credential-resolver";
 import { UNFENCED_SANDBOX_TOKEN, type SessionExecutionAttemptRef } from "@open-managed-agents/sandbox-gateway";
-import { sandboxExecutionFenceKey, type SandboxExecutionFence } from "./cloudflare-session-sandbox";
+import { isSandboxExecutionFenceCurrent, type SandboxExecutionFence } from "./cloudflare-session-sandbox";
 import { sessionOutputsPrefix } from "@open-managed-agents/shared";
 import { createR2MemoryPrefixAccess, type MemoryPrefixBucket } from "./r2-memory-access";
 import { sandboxIdlePauseMs, DEFAULT_SANDBOX_IDLE_PAUSE_MS, PortsSessionSandbox, type PortsSessionSandboxOptions, type SessionSandboxExecutor, type SessionSandboxIdleTimer } from "@open-managed-agents/session-runtime";
 import { durableObjectSandboxState, type SessionSandboxStateStorage } from "./session-sandbox-do-state";
-import { r2FilesCredentials } from "./r2-files-credentials";
 
 export interface E2BSandboxEnv {
   SANDBOX_IDLE_PAUSE_MS?: string;
@@ -55,19 +55,11 @@ export interface E2BSandboxEnv {
   E2B_DOMAIN?: string;
   /** The account plan's continuous-run cap in ms (Hobby 3600000, Pro 86400000). */
   E2B_MAX_LIFETIME_MS?: string;
-  CLOUDFLARE_ACCOUNT_ID?: string;
-  R2_ENDPOINT?: string;
-  /** Memory bucket parent key (native storage). */
-  R2_ACCESS_KEY_ID?: string;
-  R2_SECRET_ACCESS_KEY?: string;
-  MEMORY_BUCKET_NAME?: string;
-  /** Files bucket parent key (native storage). */
-  R2_FILES_ACCESS_KEY_ID?: string;
-  R2_FILES_SECRET_ACCESS_KEY?: string;
-  FILES_BUCKET_NAME?: string;
-  /** Bindings for the generic sync. */
+  /** Bindings for the generic copy sync. */
   MEMORY_BUCKET?: MemoryPrefixBucket;
   FILES_BUCKET?: R2Bucket;
+  /** Optional control-plane File API endpoint for unified-token `rclone-oma` mounts. */
+  OMA_STORAGE_GATEWAY_ENDPOINT?: string;
   /** Vault egress: the control plane's public HTTPS origin. */
   PUBLIC_BASE_URL?: string;
   MAIN_MCP?: {
@@ -88,6 +80,7 @@ export interface E2BWorkAuthority {
   attempt: SessionExecutionAttemptRef;
   isCurrent(): Promise<boolean>;
   token(sandbox: object | string): Promise<string>;
+  credential?(sandbox: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
 }
 
 export interface E2BSessionSandboxOptions {
@@ -101,6 +94,10 @@ export interface E2BSessionSandboxOptions {
   now(): number;
   /** The Session's current execution attempt; omitted = egress never rebinds on it. */
   fence?(): SandboxExecutionFence | undefined;
+  /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
+  toolWorkerFence?(): SandboxExecutionFence | undefined;
+  /** Checks whether a fence captured by an overlapping tool worker still belongs to the active continuous drain. */
+  isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
   workAuthority?: E2BWorkAuthority;
   /** The host's idle timer (SessionDO alarm); omitted = never paused. */
   idle?: SessionSandboxIdleTimer;
@@ -130,9 +127,13 @@ export class E2BSessionSandbox extends PortsSessionSandbox<E2BSandboxExecutor> {
         execution: () => options.workAuthority!.attempt,
         isCurrent: async (execution) => execution?.attemptId === options.workAuthority!.attempt.attemptId && await options.workAuthority!.isCurrent(),
       }),
-      ...(options.workAuthority !== undefined || options.fence === undefined ? {} : {
-        execution: () => options.fence!(),
-        isCurrent: async (execution) => sandboxExecutionFenceKey(options.fence!()) === sandboxExecutionFenceKey(execution),
+      ...(options.workAuthority !== undefined || (options.fence === undefined && options.toolWorkerFence === undefined) ? {} : {
+        execution: () => options.toolWorkerFence?.() ?? options.fence?.(),
+        isCurrent: async (execution) => isSandboxExecutionFenceCurrent(execution, {
+          fence: options.fence?.(),
+          toolWorkerFence: options.toolWorkerFence?.(),
+          isToolWorkerFenceCurrent: options.isToolWorkerFenceCurrent,
+        }),
       }),
       now: options.now,
     });
@@ -151,44 +152,37 @@ function e2bExecutor(runtime: E2BSandboxExecutor): SessionSandboxExecutor {
     writeFile: (path, content) => runtime.writeFile(path, content),
     writeFileBytes: (path, bytes) => runtime.writeFileBytes(path, bytes),
     setEnvVars: (env) => runtime.setEnvVars(env),
+    resolveWorkspaceRoot: () => runtime.resolveWorkspaceRoot(),
   };
 }
 
-/** The one storage switch: native mounts when the R2 parent key is configured
- * (one key for every bucket, or R2_FILES_* for the files bucket), the generic
- * sync when no key is. A files key alone would leave Memory and outputs on
- * different paths: rejected. */
-export function storageConfig(env: E2BSandboxEnv): { kind: "native"; objectStorage: E2BObjectStorageOptions } | { kind: "sync"; memory: MemoryPrefixBucket; files: R2Bucket } {
-  const memoryKey = Boolean(env.R2_ACCESS_KEY_ID || env.R2_SECRET_ACCESS_KEY);
-  log({ op: "sandbox.persistence.select", path: memoryKey ? "e2b_native" : "worker_r2_binding",
-    configuration: Object.fromEntries(["R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "MEMORY_BUCKET", "FILES_BUCKET"].map(name => [name, Boolean(env[name as keyof E2BSandboxEnv])])) }, "E2B persistence path selected");
-  const filesKey = Boolean(env.R2_FILES_ACCESS_KEY_ID || env.R2_FILES_SECRET_ACCESS_KEY);
-  if (filesKey && !memoryKey) {
-    throw new Error(
-      "SANDBOX_ADAPTER=e2b storage is half configured: R2_FILES_ACCESS_KEY_ID / R2_FILES_SECRET_ACCESS_KEY need "
-        + "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY for the memory bucket; "
-        + "set R2_ACCESS_KEY_ID for mounts, or no R2 key for the copy sync",
-    );
-  }
-  if (memoryKey) {
-    const required = ["CLOUDFLARE_ACCOUNT_ID", "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "MEMORY_BUCKET_NAME", "FILES_BUCKET_NAME"] as const;
-    const missing = required.filter((name) => !env[name]);
-    if (missing.length > 0) {
-      log({ op: "sandbox.persistence.configuration_missing", path: "e2b_native", missing }, "E2B native persistence configuration incomplete");
-      throw new Error(`SANDBOX_ADAPTER=e2b native storage requires ${missing.join(", ")}`);
+export type E2BStorageConfig =
+  | { kind: "native"; gatewayEndpoint: string; outputsPrefix(scope: RuntimeResourceScope): string }
+  | { kind: "sync"; memory: MemoryPrefixBucket; files: R2Bucket };
+
+/** The one storage switch for SANDBOX_ADAPTER=e2b: `rclone-oma` File API mounts
+ * authenticated by the per-attempt sandbox token when
+ * `OMA_STORAGE_GATEWAY_ENDPOINT` is configured, else control-plane copy sync
+ * over the Worker R2 bindings. R2 / S3 keys are never read or passed into the
+ * sandbox. */
+export function storageConfig(env: E2BSandboxEnv): E2BStorageConfig {
+  if (env.OMA_STORAGE_GATEWAY_ENDPOINT !== undefined) {
+    let endpoint: URL;
+    try { endpoint = new URL(env.OMA_STORAGE_GATEWAY_ENDPOINT); }
+    catch { throw new Error("OMA_STORAGE_GATEWAY_ENDPOINT must be a valid URL"); }
+    if (!["http:", "https:"].includes(endpoint.protocol) || !endpoint.origin || endpoint.search || endpoint.hash || endpoint.username || endpoint.password) {
+      throw new Error("OMA_STORAGE_GATEWAY_ENDPOINT must be an HTTP(S) URL without credentials, query, or fragment");
     }
-    const files = r2FilesCredentials(env);
-    const parent = (bucket: string, accessKeyId: string, secretAccessKey: string) =>
-      createR2TemporaryCredentials({ accountId: env.CLOUDFLARE_ACCOUNT_ID!, endpoint: env.R2_ENDPOINT!, bucket, accessKeyId, secretAccessKey });
+    log({ op: "sandbox.persistence.select", path: "e2b_oma_gateway",
+      configuration: Object.fromEntries(["OMA_STORAGE_GATEWAY_ENDPOINT", "MEMORY_BUCKET", "FILES_BUCKET"].map(name => [name, Boolean(env[name as keyof E2BSandboxEnv])])) }, "E2B persistence path selected");
     return {
       kind: "native",
-      objectStorage: {
-        memory: parent(env.MEMORY_BUCKET_NAME!, env.R2_ACCESS_KEY_ID!, env.R2_SECRET_ACCESS_KEY!),
-        outputs: parent(env.FILES_BUCKET_NAME!, files.accessKeyId, files.secretAccessKey),
-        outputsPrefix: (scope) => sessionOutputsPrefix(scope.workspaceId, scope.sessionId),
-      },
+      gatewayEndpoint: endpoint.origin,
+      outputsPrefix: (scope) => sessionOutputsPrefix(scope.workspaceId, scope.sessionId),
     };
   }
+  log({ op: "sandbox.persistence.select", path: "worker_r2_binding",
+    configuration: Object.fromEntries(["OMA_STORAGE_GATEWAY_ENDPOINT", "MEMORY_BUCKET", "FILES_BUCKET"].map(name => [name, Boolean(env[name as keyof E2BSandboxEnv])])) }, "E2B persistence path selected");
   const missing = [...(env.MEMORY_BUCKET === undefined ? ["MEMORY_BUCKET"] : []), ...(env.FILES_BUCKET === undefined ? ["FILES_BUCKET"] : [])];
   if (missing.length > 0) throw new Error(`SANDBOX_ADAPTER=e2b copy sync requires the ${missing.join(", ")} binding`);
   return { kind: "sync", memory: env.MEMORY_BUCKET!, files: env.FILES_BUCKET! };
@@ -204,10 +198,18 @@ export function createE2BSessionSandbox(input: {
   storage: SessionSandboxStateStorage;
   scope(): RuntimeResourceScope;
   networking(): Promise<SessionNetworking | undefined>;
+  /** Normalized hostnames of MCP servers configured on the Session's agent. */
+  mcpHosts?(): readonly string[];
+  /** Attached repository hosts (platform channels under `limited` networking). */
+  repositoryChannels?(): Promise<readonly string[]> | readonly string[];
   fence(): SandboxExecutionFence | undefined;
+  toolWorkerFence?(): SandboxExecutionFence | undefined;
+  isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
   /** The sandbox token for one relay delivery of `attempt` (SessionDO's
    * attemptSandboxTokens over the main worker's issueSandboxToken). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
+  /** Companion returning both token and per-attempt public egress CA cert PEM (#590). */
+  relayCredential?(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
   /** Schedules the idle pause (design §0.0 rule 11) `pauseMs` = IDLE_MS. */
   idleTimer?: Omit<SessionSandboxIdleTimer, "pauseMs">;
 }): E2BSessionSandbox {
@@ -219,6 +221,26 @@ export function createE2BSessionSandbox(input: {
   assertLeaseCoversIdle("SANDBOX_ADAPTER=e2b", leaseMs, idleMs);
   const maxLifetimeMs = parseMaxLifetime(env.E2B_MAX_LIFETIME_MS!, idleMs);
   const storage = storageConfig(env);
+  const gatewayStorage: E2BObjectStorageOptions | undefined = storage.kind === "native"
+    ? {
+        gatewayEndpoint: storage.gatewayEndpoint,
+        outputsPrefix: storage.outputsPrefix,
+        sandboxToken: async (sandbox?: object | string) => {
+          // AttemptSandboxTokens keys a physical sandbox by its stable E2B
+          // runtime id. Do not pass the executor object here, otherwise the
+          // later Work runner delivery would look like a new sandbox and
+          // rotate the token while rclone-oma still holds the old one.
+          const identity = typeof sandbox === "object" && sandbox !== null && "runtimeHandle" in sandbox
+            ? (sandbox as E2BSandboxExecutor).runtimeHandle().runtimeId
+            : sandbox;
+          if (input.workAuthority !== undefined) return input.workAuthority.token(identity ?? `oma-storage:${input.scope().sessionId}`);
+          const current = input.toolWorkerFence?.() ?? input.fence();
+          if (current === undefined) throw new Error("OMA gateway storage requires an active Session execution");
+          const scope = input.scope();
+          return input.relayToken({ workspaceId: scope.workspaceId, sessionId: scope.sessionId, ...current }, identity);
+        },
+      }
+    : undefined;
   const template = env.E2B_TEMPLATE!;
   const relayEndpoint = () => {
     let endpoint: URL;
@@ -241,8 +263,8 @@ export function createE2BSessionSandbox(input: {
         maxLifetimeMs,
         user: "oma-worker",
         managedBootstrap: { ...(input.workAuthority ? { disableAutoResume: true } : {}) },
-        ...(storage.kind === "native"
-          ? { setup: E2B_SANDBOX_SETUP, channels: [new URL(env.R2_ENDPOINT!).hostname], objectStorage: storage.objectStorage }
+        ...(gatewayStorage !== undefined
+          ? { setup: E2B_OMA_SANDBOX_SETUP, channels: [new URL(gatewayStorage.gatewayEndpoint).hostname], objectStorage: gatewayStorage }
           : { setup: E2B_MANAGED_SYNC_SETUP }),
       });
       const { ports } = createSandboxPorts(adapter, {
@@ -266,17 +288,39 @@ export function createE2BSessionSandbox(input: {
           authorize: async () => true,
         },
         egress: {
-          ...(input.workAuthority === undefined ? {} : { channels: async () => [new URL(env.PUBLIC_BASE_URL!).hostname] }),
+          channels: async () => {
+            const hosts = new Set<string>();
+            if (input.workAuthority !== undefined && env.PUBLIC_BASE_URL) {
+              hosts.add(new URL(env.PUBLIC_BASE_URL).hostname);
+            }
+            for (const host of await input.repositoryChannels?.() ?? []) {
+              hosts.add(host);
+            }
+            return [...hosts].sort();
+          },
           gateway: {
             // The relay calls <endpoint>/v1/oma/egress/{resolve,forward}: the
             // control plane's existing ingress (apps/main), which verifies the
             // token, its scope and the Session itself.
             endpoint: { get url() { return relayEndpoint(); } },
             issueToken: async ({ attempt, sandbox }) => {
-              // Warm-up (no attempt): a value the gateway always refuses.
+              // Warm-up (no attempt): gateway refuses untokened egress.
               if (attempt === null) return UNFENCED_SANDBOX_TOKEN;
               return input.workAuthority !== undefined ? input.workAuthority.token(sandbox ?? {}) : input.relayToken(attempt, sandbox);
             },
+            ...(input.workAuthority?.credential !== undefined || input.relayCredential !== undefined
+              ? {
+                  issueEgressCredential: async ({ attempt, sandbox }) => {
+                    if (attempt === null) return { token: UNFENCED_SANDBOX_TOKEN, egressCaCert: null };
+                    const issued = input.workAuthority !== undefined
+                      ? (input.workAuthority.credential !== undefined
+                          ? await input.workAuthority.credential(sandbox ?? {})
+                          : { token: await input.workAuthority.token(sandbox ?? {}), egressCaCertPem: null })
+                      : await input.relayCredential!(attempt, sandbox);
+                    return { token: issued.token, egressCaCert: issued.egressCaCertPem };
+                  },
+                }
+              : {}),
             authenticate: async () => null,
             handle: async () => new Response(`Credential egress is served by the control plane at ${EGRESS_RELAY_PATH}`, { status: 404 }),
           },
@@ -293,7 +337,7 @@ export function createE2BSessionSandbox(input: {
       if (substitutions.length > 0) relayEndpoint();
       return {
         from: { image: template },
-        egress: sessionEgressPolicy(scope, await input.networking(), substitutions),
+        egress: sessionEgressPolicy(scope, await input.networking(), substitutions, { mcpHosts: input.mcpHosts?.() }),
         stores,
         outputs: outputsBinding(scope),
         idleMs,
@@ -302,6 +346,8 @@ export function createE2BSessionSandbox(input: {
     },
     now: Date.now,
     fence: input.fence,
+    ...(input.toolWorkerFence === undefined ? {} : { toolWorkerFence: input.toolWorkerFence }),
+    ...(input.isToolWorkerFenceCurrent === undefined ? {} : { isToolWorkerFenceCurrent: input.isToolWorkerFenceCurrent }),
     workAuthority: input.workAuthority,
     ...(input.idleTimer === undefined ? {} : { idle: { pauseMs: idleMs, ...input.idleTimer } }),
   });

@@ -36,14 +36,27 @@ The CLI lives in this repo (`packages/cli`).
 
 ### Configure
 
-The CLI reads two env vars:
+Authenticate interactively with a browser (defaults to `https://app.openma.ai` and stores `base_url` and credentials per profile in `~/.config/oma/credentials.json`; pass `--base-url` or set `OMA_BASE_URL` to override):
+
+```bash
+oma auth login
+oma whoami
+```
+
+For headless / agent environments without a browser, export the two env vars instead (create a key under **API Keys** in the Console):
 
 ```bash
 export OMA_BASE_URL="https://app.openma.ai"
 export OMA_API_KEY="oma_..."
 ```
 
-For self-hosters, point `OMA_BASE_URL` at your own deployment.
+For self-hosters, replace `https://app.openma.ai` with your own deployment origin (the Console **Dashboard** and **Local Runtimes** pages copy-fill your current `window.location.origin`, including `oma bridge setup --server-url=<origin>`).
+
+To give a coding agent the CLI/API workflow skill:
+
+```bash
+npx skills add openma-ai/open-managed-agents --skill openma
+```
 
 ### Common commands
 
@@ -74,6 +87,14 @@ oma usage
 ```
 
 Run `oma --help` or `oma <command> --help` for the full surface.
+
+`oma sessions chat` returns when the session goes idle or is terminated, and its exit status tells a script how the turn ended:
+
+| Exit | Meaning |
+|---|---|
+| `0` | The turn ended with `stop_reason: end_turn`. |
+| `3` | The session is waiting on `requires_action`. The pending event ids are printed to stderr; answer them with `user.tool_confirmation` or `user.custom_tool_result` on `POST /v1/sessions/:id/events`, then follow the turn with `oma sessions tail`. |
+| `1` | The turn did not finish: the stream sent an `error` frame, the session was terminated, it stopped on another reason such as `retries_exhausted`, or the stream closed before the session went idle. |
 
 <Aside type="tip" title="Pipe-friendly">
   CLI subcommands accept `--json` and emit machine-readable output. Pipe into `jq` for ad-hoc analysis.
@@ -297,7 +318,7 @@ Agent extensions under `_oma`; arbitrary root fields are rejected.
 | `aux_model` | Auxiliary model used for tool-internal LLM work (e.g. `web_fetch` summarization). When unset, tools fall back to returning raw content. |
 | `appendable_prompts` | Versioned prompt IDs appended to the Agent system context. |
 | `harness` | Selects the agent loop harness implementation. Reserved for OMA-managed runtimes. |
-| `acp` | Process, restart, idle-timeout, and per-turn-timeout configuration used when `harness` is `acp-sandbox`. The command runs through the selected sandbox provider's duplex-process Port. |
+| `acp` | Process, restart, idle-timeout, and per-turn-timeout configuration used when `harness` is `acp-sandbox`. The command runs through the selected sandbox provider's duplex-process Port. For `registry: "pi-acp@0.1.9"`, `acp.agent.pi_version` optionally selects the exact `@earendil-works/pi-coding-agent` version (`>=1.3.0 <2`, default `1.5.2`). |
 | `runtime_binding` | Selects which sandbox runtime services the agent's sessions. Reserved for OMA-managed runtimes. |
 
 TypeScript gets strong request and response types from `@openma/sdk`. Python and Go continue to use their official SDK escape hatches:

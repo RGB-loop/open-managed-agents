@@ -144,9 +144,11 @@ export interface AgentConfig {
       /** Explicit process (Harbor's `local` distribution). Exactly one of
        * `command` or `registry` is set. */
       command?: string;
-      /** Pinned ACP registry reference such as `claude-acp@0.94.0`; the
+      /** Pinned ACP registry reference such as `claude-acp@0.94.0` or `pi-acp@0.1.9`; the
        * sandbox installs it and spawns a generated launcher. */
       registry?: string;
+      /** Exact Pi SDK version (`@earendil-works/pi-coding-agent`, `>=1.3.0 <2`) for `pi-acp@0.1.9`. */
+      pi_version?: string;
       args?: string[];
       env?: Record<string, string | undefined>;
       cwd?: string;
@@ -255,6 +257,11 @@ export interface EnvironmentConfig {
     dockerfile?: string;
   };
   metadata?: Record<string, unknown>;
+  /** OpenMA-only Environment settings carried outside official CMA `config`. */
+  _oma?: {
+    sandbox_image?: string;
+    env?: Record<string, string>;
+  };
   created_at: string;
   updated_at?: string;
   archived_at?: string;
@@ -492,7 +499,7 @@ export interface AgentToolUseEvent extends EventBase {
   id: string;
   name: string;
   input: Record<string, unknown>;
-  evaluated_permission?: "allow" | "ask";
+  evaluated_permission?: "allow" | "ask" | "deny";
 }
 
 export interface AgentToolResultEvent extends EventBase {
@@ -529,6 +536,7 @@ export interface AgentMcpToolUseEvent extends EventBase {
   mcp_server_name: string;
   name: string;
   input: Record<string, unknown>;
+  evaluated_permission?: "allow" | "ask" | "deny";
 }
 
 export interface AgentMcpToolResultEvent extends EventBase {
@@ -655,6 +663,17 @@ export interface AgentThreadMessageReceivedEvent extends EventBase {
   content: ContentBlock[];
 }
 
+export interface AgentCompactionCoverage {
+  session_thread_id: string;
+  from_revision: number;
+  from_index: number;
+  through_revision: number;
+  through_index: number;
+  through_event_id: string;
+  snapshot_revision: number;
+  snapshot_index: number;
+}
+
 export interface AgentThreadContextCompactedEvent extends EventBase {
   type: "agent.thread_context_compacted";
   original_message_count: number;
@@ -685,6 +704,12 @@ export interface AgentThreadContextCompactedEvent extends EventBase {
   trigger?: "auto" | "manual";
   /** Token count before compaction (best-effort estimate). Telemetry only. */
   pre_tokens?: number;
+  /** Context window boundary policy: "summary" (default) or "window_reset". */
+  policy?: "summary" | "window_reset";
+  /** Zero-based index of the new window started by this boundary (for window_reset). */
+  window_index?: number;
+  /** Canonical source-position range and thread provenance covered by this summary. */
+  coverage?: AgentCompactionCoverage;
 }
 
 // Session events
@@ -854,14 +879,15 @@ export interface SpanOutcomeEvaluationEndEvent extends EventBase {
   };
 }
 
-// Aux events — platform-internal LLM calls made on behalf of a tool
-// (e.g. web_fetch summarization). Distinct from `span.model_request_*`,
-// which track the main agent loop's model calls. These let consumers
-// (cost dashboards, trajectory viewers) attribute aux usage separately.
+// Tool-internal LLM calls made on behalf of a tool (e.g. web_fetch
+// summarization or the auto-permission reviewer). Distinct from
+// `span.model_request_*`, which track the main agent loop's model calls.
 export interface AuxModelCallEvent extends EventBase {
   type: "aux.model_call";
-  /** Resolved model identifier (the agent's `aux_model.id` handle). */
+  /** Resolved model identifier for the actual reviewer/tool-internal call. */
   model_id: string;
+  /** Whether the call used the explicit aux model or the main-model fallback. */
+  model_role?: "aux" | "main";
   /** What the aux model was used for. Extensible — first user is "web_summarize". */
   task: "web_summarize" | string;
   /** Tool-use event that triggered this aux call (for trajectory linking). */
@@ -908,14 +934,6 @@ export interface SystemUserMessagePromotedEvent extends EventBase {
   /** ISO timestamp drain stamped on the same row. */
   processed_at: string;
   session_thread_id: string;
-}
-
-export interface SystemUserMessageCancelledEvent extends EventBase {
-  type: "system.user_message_cancelled";
-  event_id: string;
-  pending_seq: number;
-  session_thread_id: string;
-  cancelled_at: number;
 }
 
 export type SessionEvent =
@@ -965,8 +983,7 @@ export type SessionEvent =
   | SpanCompactionSummarizeEndEvent
   | AuxModelCallEvent
   | SystemUserMessagePendingEvent
-  | SystemUserMessagePromotedEvent
-  | SystemUserMessageCancelledEvent;
+  | SystemUserMessagePromotedEvent;
 
 /**
  * Event types defined by Anthropic's Managed Agents spec — what their

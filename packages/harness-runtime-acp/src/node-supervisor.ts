@@ -10,6 +10,11 @@ import { createWorkTurnCoordinator, type WorkTurnCoordinator } from "./work-turn
 import type { WorkControlRuntime, WorkFinalizationPort, WorkTurnCompletion } from "./work-control-runtime.js";
 export type { WorkControlRuntime, WorkFinalizationPort, WorkTurnCompletion } from "./work-control-runtime.js";
 import { parseInstalledHarnesses } from "@open-managed-agents/acp-runtime/installed-harnesses";
+import {
+  expectedPiVersionForHarness,
+  extractReportedPiVersion,
+  parsePiInstalledHarnessVersion,
+} from "@open-managed-agents/acp-runtime/registry-pins";
 import { createExecutionChannelsHttpResolver } from "./execution-channels-http.js";
 import {
   resolveAcpRelease, prepareAcpRelease, validateAcpRelease, acpReleaseMatchesSource,
@@ -24,6 +29,8 @@ import { randomUUID } from "node:crypto";
 import { safeSkillArchivePath } from "@open-managed-agents/acp-runtime/skill-package";
 import { unzipSync } from "fflate";
 import {
+  SESSION_PLATFORM_ROOT,
+  SESSION_SKILLS_ROOT,
   SESSION_WORKSPACE_ROOT,
   sessionMemoryResourceFact,
   sessionResourceFacts,
@@ -41,6 +48,7 @@ import { NodeSpawner } from "@open-managed-agents/acp-runtime/node-spawner";
 import {
   managedMcpProxyFromWorkEnvironment,
   projectAcpSandboxMcpServers,
+  supportsAcpMetaSystemPrompt,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { wireHostedInferenceForAcpLaunch } from "@open-managed-agents/harness-inference-adapters";
 import { bindAcpAgentState, type AcpStatefulAgentSpec } from "@open-managed-agents/acp-runtime/native-state";
@@ -51,22 +59,33 @@ import {
 } from "@open-managed-agents/harness-supervisor";
 
 import {
-  createManagedHarnessHttpRecoveryHistory,
   createManagedHarnessHttpSkillSource,
   type ManagedHarnessHttpScheduler,
   type ManagedHarnessHttpSkillSource,
   type ManagedHarnessWireSession,
 } from "./http-control.js";
+import type {
+  AcpCanonicalPosition,
+  AcpCompactionBoundaryPayload,
+  AcpCompactionPersistenceResult,
+  AcpRecoverySummarizer,
+} from "@open-managed-agents/agent-harness";
+import type { ManagedHarnessRecoveryReason } from "./index.js";
 import {
   createAcpNativeSessionState,
   createRecoverableNativeSession,
   createNodeAcpHarnessStateIo,
+  resolveHostPlatformPath,
   type NodeAcpHarnessStateIo,
+  type RecoverableNativeHistoryResult,
 } from "./node.js";
+import type { ManagedRecoveryEvent } from "./semantic-recovery.js";
 import {
-  createManagedEventSemanticRecovery,
-  type ManagedHarnessRecoveryHistoryPort,
-} from "./semantic-recovery.js";
+  buildWorkRecoveryWarning,
+  createWorkGatewayRecoverySummarizer,
+  resolveWorkRecoveryBudget,
+  wireCompactionBoundaryEvent,
+} from "./work-recovery.js";
 
 const CONTROL_PLANE_ENV_KEYS = [
   "ANTHROPIC_BASE_URL",
@@ -110,6 +129,9 @@ export interface ManagedAcpSessionAgentSnapshot {
   readonly skills: readonly ManagedAcpSkillSnapshot[];
   readonly system: string | null;
   readonly tools: readonly Readonly<Record<string, unknown>>[];
+  readonly context_management?: Readonly<Record<string, unknown>>;
+  readonly model_settings?: Readonly<Record<string, unknown>>;
+  readonly _oma?: Readonly<Record<string, unknown>>;
 }
 
 export interface ManagedAcpSkillSnapshot extends Readonly<Record<string, unknown>> {
@@ -132,6 +154,9 @@ export interface NodeManagedAcpSupervisorAppOptions {
   environment?: Readonly<Record<string, string | undefined>>;
   /** Host path corresponding to protocol `/workspace`; defaults to `/workspace`. */
   workspacePath?: string;
+  /** Host path corresponding to protocol `/oma`; defaults to `/oma` in containers
+   * or a sibling host directory outside `workspacePath` on host-backed tests. */
+  platformPath?: string;
   heartbeatIntervalMs?: number;
   fetch?: typeof globalThis.fetch;
   /** Existing control-plane authority; Work bearer never doubles as model/MCP. */
@@ -161,7 +186,14 @@ export interface NodeManagedAcpSupervisorAppOptions {
     retry?: { maxAttempts?: number };
   };
   supervisorScheduler?: HarnessSupervisorScheduler;
-  recovery?: { maxCharacters?: number };
+  recovery?: {
+    maxCharacters?: number;
+    maxTokens?: number;
+    summarize?: AcpRecoverySummarizer;
+    persistCompaction?: (
+      boundary: AcpCompactionBoundaryPayload,
+    ) => Promise<AcpCompactionPersistenceResult>;
+  };
   lifecycle?: {
     drainDeadlineMs?: number;
     drainPollIntervalMs?: number;
@@ -185,8 +217,10 @@ interface ActiveRunContext {
   workspacePath: string;
   outputPath: string | null;
   channels: ManagedAcpExecutionChannels | null;
-  history: ManagedHarnessRecoveryHistoryPort;
-  recoveryHistory: ManagedHarnessRecoveryHistoryPort;
+  recoverySnapshot(): Promise<{
+    events: ManagedRecoveryEvent[];
+    snapshotPosition: AcpCanonicalPosition | null;
+  }>;
   skills: ManagedHarnessHttpSkillSource;
   /** Project one retrying startup attempt under this run's Work claim. */
   reportStartupRetry(id: string): Promise<void>;
@@ -222,8 +256,9 @@ export function createNodeManagedAcpSupervisorApp(
     installedHarnesses !== null || options.agentId !== undefined || options.resolveAgent !== undefined
   )) throw new TypeError(`${sourceVariable} cannot be combined with installed harness or agent overrides`);
   const workspacePath = options.workspacePath ?? SESSION_WORKSPACE_ROOT;
+  const platformPath = resolveHostPlatformPath(workspacePath, options.platformPath, environment);
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5_000;
-  const stateIo = options.stateIo ?? createNodeAcpHarnessStateIo({ workspacePath });
+  const stateIo = options.stateIo ?? createNodeAcpHarnessStateIo({ workspacePath, platformPath });
   const acpRuntime = options.acpRuntime ?? createAcpRuntime({
     type: "local",
     spawner: new NodeSpawner(),
@@ -254,6 +289,8 @@ export function createNodeManagedAcpSupervisorApp(
     let turns!: WorkTurnCoordinator;
     let platformInstructions = "";
     let currentInputIds = new Set<string>();
+    let currentThreadId = "sthr_primary";
+    let pendingStartupRecoveryReason: ManagedHarnessRecoveryReason | undefined;
     let prepareNativePrompt: (() => Promise<void>) | undefined;
     let piCustomPlan: Awaited<ReturnType<typeof preparePiCoreMcp>> = null;
     let coreMcpBaseUrl = "";
@@ -271,20 +308,92 @@ export function createNodeManagedAcpSupervisorApp(
         for (let attempt = 1; ; attempt += 1) {
           try {
             const session = await acpRuntime.start(sessionOptions);
+            const expectedPiVersion = expectedPiVersionForHarness(harness);
+            const reportedPiVersion = extractReportedPiVersion(session.agentCapabilities);
+            const parsedPiHarness = harness.id === "pi-acp" ? parsePiInstalledHarnessVersion(harness.version) : null;
+            const reportedAdapterIsOpenmaPi = session.agentInfo?.name === "openma-pi-acp"
+              && parsedPiHarness !== null
+              && session.agentInfo?.version === parsedPiHarness.adapterVersion;
+            if (
+              expectedPiVersion !== undefined
+              && (reportedPiVersion !== undefined || reportedAdapterIsOpenmaPi)
+              && reportedPiVersion !== expectedPiVersion
+            ) {
+              await session.dispose().catch(() => undefined);
+              throw new NodeManagedAcpStartupConfigurationFailure(
+                "preparation_failed",
+                new Error(`ACP adapter loaded Pi ${reportedPiVersion ?? "unknown"}, expected ${expectedPiVersion}`),
+              );
+            }
+            if (reportedPiVersion !== undefined) {
+              logInfo(
+                {
+                  op: "acp.pi.initialized",
+                  session_id: activeSession.id,
+                  work_id: environment.ANTHROPIC_WORK_ID,
+                  harness_id: harness.id,
+                  harness_version: harness.version,
+                  pi_version: reportedPiVersion,
+                },
+                "Pi ACP adapter initialized",
+              );
+            }
+            const initialRecoveryReason = pendingStartupRecoveryReason;
+            pendingStartupRecoveryReason = undefined;
+            const sessionMetadata = isRecord(activeSession.metadata)
+              ? activeSession.metadata as Record<string, unknown>
+              : undefined;
+            const summarizer = options.recovery?.summarize ?? createWorkGatewayRecoverySummarizer({
+              sessionId: activeSession.id,
+              channels: active.channels,
+              agent: activeSession.agent,
+              metadata: sessionMetadata,
+              fetch: options.fetch,
+            });
+            const persistCompaction = options.recovery?.persistCompaction
+              ?? (async (boundary: AcpCompactionBoundaryPayload) => {
+                const event = wireCompactionBoundaryEvent(
+                  boundary,
+                  `sevt_${randomUUID()}`,
+                  new Date().toISOString(),
+                );
+                return turns.persistCompaction(event, run.signal);
+              });
             const native = createRecoverableNativeSession({
-              session, sessionOptions, runtime: acpRuntime,
-              state: sessionState, sessionId: () => activeSession.id,
-              nativeReady: session => turns.nativeReady(session),
+              session,
+              sessionOptions,
+              runtime: acpRuntime,
+              state: sessionState,
+              sessionId: () => activeSession.id,
+              nativeReady: (readySession) => turns.nativeReady(readySession),
               instructions: () => platformInstructions,
-              history: async () => (await active.recoveryHistory.list(activeSession.id)).filter(event =>
-                event.type !== "user.message" || event.processed_at != null && !currentInputIds.has(String(event.id))),
-              maxCharacters: options.recovery?.maxCharacters,
+              history: () => active.recoverySnapshot(),
+              initialRecoveryReason,
+              threadId: () => currentThreadId,
+              currentInputIds: () => currentInputIds,
+              budget: () => resolveWorkRecoveryBudget({
+                agent: activeSession.agent,
+                channels: active.channels,
+                metadata: sessionMetadata,
+                recovery: options.recovery,
+              }),
+              summarize: summarizer,
+              persistCompaction,
+              onRecovered: async ({ reason, result }) => {
+                await turns.publishWarning(
+                  buildWorkRecoveryWarning(reason, result, `sevt_${randomUUID()}`, new Date().toISOString()),
+                );
+              },
             });
             prepareNativePrompt = native.beforeRootPrompt;
             turns.nativeReady(native.session);
             return native.session;
           } catch (error) {
             if (run.signal.aborted) throw error;
+            if (error instanceof NodeManagedAcpStartupConfigurationFailure) {
+              run.exhausted(error);
+              throw error;
+            }
             let retry = attempt < startupRetry.attempts;
             if (retry) {
               retry = await active.reportStartupRetry(`${run.nonce}:${attempt}`).then(() => true, () => false);
@@ -358,9 +467,15 @@ export function createNodeManagedAcpSupervisorApp(
               : { OUTPUT_PATH: active.outputPath }),
           },
         };
+        const effectivePlatformPath = stateIo.platformPath;
+        const agentHomesRoot = effectivePlatformPath !== undefined && effectivePlatformPath !== SESSION_PLATFORM_ROOT
+          ? join(effectivePlatformPath, "agent-homes")
+          : `${SESSION_PLATFORM_ROOT}/agent-homes`;
         const binding = bindAcpAgentState({
           sessionId: session.id,
           agent: baseAgent,
+          stateRoot: `${SESSION_PLATFORM_ROOT}/harness-state`,
+          agentHomesRoot,
         });
         const modelHandle = typeof session.agent.model === "string"
           ? session.agent.model
@@ -413,7 +528,7 @@ export function createNodeManagedAcpSupervisorApp(
           piCustomPlan = custom;
           if (custom) {
             await stateIo.writeFile(custom.extensionPath, custom.source);
-            await writePiCustomAnswers(stateIo, custom.answersPath, await active.recoveryHistory.list(session.id));
+            await writePiCustomAnswers(stateIo, custom.answersPath, (await active.recoverySnapshot()).events);
           }
         }
         logInfo({op:"acp.tools.configured",session_id:session.id,work_id:environment.ANTHROPIC_WORK_ID,
@@ -430,7 +545,13 @@ export function createNodeManagedAcpSupervisorApp(
             sessionsToken: active.channels?.mcpProxy.sessionsToken,
             servers: session.agent.mcp_servers,
           }), ...(piCustomPlan ? [piCustomPlan.server] : [])],
+          ...(resourceFacts.skills.length > 0
+            ? { skills: resourceFacts.skills, workspaceRoot: resourceFacts.workspaceRoot }
+            : {}),
           sessionRequestMeta: {
+            ...(supportsAcpMetaSystemPrompt(binding.adapterId) && instructions.length > 0
+              ? { systemPrompt: { append: instructions } }
+              : {}),
             openma: {
               session_id: session.id,
               agent_id: session.agent.id,
@@ -454,20 +575,19 @@ export function createNodeManagedAcpSupervisorApp(
       }
     };
     const guardedSessionState = {
-      beforeStart: (command: Parameters<typeof sessionState.beforeStart>[0]) => prepareBeforeNative(() => sessionState.beforeStart(command)),
+      beforeStart: async (command: Parameters<typeof sessionState.beforeStart>[0]) => {
+        const preparedStart = await prepareBeforeNative(() => sessionState.beforeStart(command));
+        pendingStartupRecoveryReason = preparedStart.semanticRecoveryReason;
+        // Defer semantic recovery until post-admission prompt dispatch so
+        // permission verification, input consumption CAS, root proof, model
+        // compaction and canonical warning share one fenced recovery path.
+        return { command: preparedStart.command };
+      },
       prepare: (command: Parameters<typeof sessionState.prepare>[0]) => prepareBeforeNative(() => sessionState.prepare(command)),
       onReady: sessionState.onReady.bind(sessionState),
       checkpoint: sessionState.checkpoint.bind(sessionState),
       release: sessionState.release.bind(sessionState),
     };
-    const semanticRecovery = createManagedEventSemanticRecovery({
-      history: {
-        async list(sessionId) {
-          return active.history.list(sessionId);
-        },
-      },
-      maxCharacters: options.recovery?.maxCharacters,
-    });
     const runtime = options.control?.runtime;
     // The composition must supply the installed gated Work control runtime;
     // never fall back to a public-history runner without consumption fences.
@@ -478,7 +598,7 @@ export function createNodeManagedAcpSupervisorApp(
     }
     const finalization = options.finalization;
     turns = createWorkTurnCoordinator({
-      outputJournal: nodeWorkOutputJournal(workspacePath),
+      outputJournal: nodeWorkOutputJournal(platformPath),
       runtime,
       fallbackHarnessId: options.agentId ?? harness.id,
       fetch: options.fetch,
@@ -489,11 +609,14 @@ export function createNodeManagedAcpSupervisorApp(
         const source = isRecord(event.source_position) ? event.source_position : undefined;
         const batch = source && isRecord(source.input_batch) ? source.input_batch : undefined;
         currentInputIds = new Set(batch && Array.isArray(batch.ids) ? batch.ids.map(String) : [String(event.id)]);
+        currentThreadId = typeof event.session_thread_id === "string" && event.session_thread_id.length > 0
+          ? event.session_thread_id
+          : "sthr_primary";
         if (piCustomPlan) {
           // Config is reconstructed before a missing-native-state restart;
           // only native conversation artifacts are checkpointed.
           await stateIo.writeFile(piCustomPlan.extensionPath, piCustomPlan.source);
-          await writePiCustomAnswers(stateIo, piCustomPlan.answersPath, await active.recoveryHistory.list(activeSession.id));
+          await writePiCustomAnswers(stateIo, piCustomPlan.answersPath, (await active.recoverySnapshot()).events);
         }
         await prepareNativePrompt?.();
       },
@@ -530,7 +653,7 @@ export function createNodeManagedAcpSupervisorApp(
           throw new Error("A valid scoped ANTHROPIC_WORK_SECRET is required");
         }
         if (source !== undefined) {
-          const releasePath = `/workspace/.openma/harness-releases/${encodeURIComponent(input.scope.sessionId)}.json`;
+          const releasePath = `${SESSION_PLATFORM_ROOT}/harness-releases/${encodeURIComponent(input.scope.sessionId)}.json`;
           let release: AcpRelease;
           let saved: string | undefined;
           try { saved = await stateIo.readFile(releasePath); }
@@ -567,26 +690,55 @@ export function createNodeManagedAcpSupervisorApp(
           sessionsToken: proxy.sessionsToken,
           fetch: options.fetch,
         }));
-        const history: ManagedHarnessRecoveryHistoryPort = {
-          async list() {
-            const events: import("./semantic-recovery.js").ManagedRecoveryEvent[] = [];
-            let cursor: string | null = null;
-            // Canonical append order includes replies persisted after queued
-            // successors. Do not slice at the current input or deduplicate text.
-            do {
-              const page = await recoveryReader.read({cursor, limit:100, signal:input.signal});
-              for (const event of page.events) {
-                if (["user.message", "agent.message", "agent.tool_use", "agent.tool_result",
-                  "agent.custom_tool_use", "agent.mcp_tool_use", "agent.mcp_tool_result",
-                  "user.custom_tool_result", "agent.thread_context_compacted"].includes(event.type)) {
-                  events.push(event as import("./semantic-recovery.js").ManagedRecoveryEvent);
+        const recoverySnapshot = async (): Promise<{
+          events: ManagedRecoveryEvent[];
+          snapshotPosition: AcpCanonicalPosition | null;
+        }> => {
+          const events: ManagedRecoveryEvent[] = [];
+          let snapshotPosition: AcpCanonicalPosition | null = null;
+          let cursor: string | null = null;
+          // Canonical append order includes replies persisted after queued
+          // successors. Track the latest canonical position across all rows
+          // for compaction fencing without slicing or deduplicating by text.
+          do {
+            const page = await recoveryReader.read({ cursor, limit: 100, signal: input.signal });
+            for (const event of page.events) {
+              const source = isRecord(event.source_position) ? event.source_position : undefined;
+              if (
+                source !== undefined
+                && Number.isSafeInteger(source.revision)
+                && Number(source.revision) >= 1
+                && Number.isSafeInteger(source.index)
+                && Number(source.index) >= 0
+              ) {
+                const pos = { revision: Number(source.revision), index: Number(source.index) };
+                if (
+                  snapshotPosition === null
+                  || pos.revision > snapshotPosition.revision
+                  || (pos.revision === snapshotPosition.revision && pos.index > snapshotPosition.index)
+                ) {
+                  snapshotPosition = pos;
                 }
               }
-              cursor = page.cursor;
-              if (!page.hasMore) break;
-            } while (true);
-            return events;
-          },
+              if ([
+                "user.message",
+                "agent.message",
+                "agent.tool_use",
+                "agent.tool_result",
+                "agent.custom_tool_use",
+                "agent.mcp_tool_use",
+                "agent.mcp_tool_result",
+                "user.custom_tool_result",
+                "agent.thread_context_compacted",
+                "session.status_idle",
+              ].includes(event.type)) {
+                events.push(event as ManagedRecoveryEvent);
+              }
+            }
+            cursor = page.cursor;
+            if (!page.hasMore) break;
+          } while (true);
+          return { events, snapshotPosition };
         };
         const skills = createManagedHarnessHttpSkillSource({
           apiBaseUrl: proxy.gatewayBaseUrl,
@@ -611,15 +763,7 @@ export function createNodeManagedAcpSupervisorApp(
           workspacePath: input.workspacePath,
           outputPath: input.outputPath,
           channels: resolvedChannels?.type === "ready" ? resolvedChannels.channels : null,
-          history: createManagedHarnessHttpRecoveryHistory({
-            apiBaseUrl: proxy.gatewayBaseUrl,
-            sessionsToken: proxy.sessionsToken,
-            fetch: options.fetch,
-            retry: options.control?.retry,
-            scheduler: options.control?.scheduler,
-            signal: input.signal,
-          }),
-          recoveryHistory: history,
+          recoverySnapshot,
           skills,
           reportStartupRetry: (id) => publishStartupRetry({
             apiBaseUrl: proxy.gatewayBaseUrl,
@@ -642,7 +786,6 @@ export function createNodeManagedAcpSupervisorApp(
       acpRuntime: startupRetryingRuntime,
       sessionPreparation: guardedSessionState,
       sessionState: guardedSessionState,
-      semanticRecovery,
       drainDeadlineMs: options.lifecycle?.drainDeadlineMs,
       drainPollIntervalMs: options.lifecycle?.drainPollIntervalMs,
       abortGraceMs: options.lifecycle?.abortGraceMs,
@@ -846,6 +989,9 @@ export function decodeManagedAcpSessionSnapshot(
       system: agent.system,
       tools,
       ...(inference === undefined ? {} : { inference }),
+      ...(isRecord(agent.context_management) ? { context_management: agent.context_management } : {}),
+      ...(isRecord(agent.model_settings) ? { model_settings: agent.model_settings } : {}),
+      ...(isRecord(agent._oma) ? { _oma: agent._oma } : {}),
     },
   };
 }
@@ -904,9 +1050,8 @@ async function materializeSkills(input: {
   return facts;
 }
 
-/** In-sandbox Skill root: jail-local under the protocol workspace (the host
- * cache root SESSION_SKILLS_ROOT cannot cross the sandbox boundary). */
-const WORK_SKILLS_ROOT = `${SESSION_WORKSPACE_ROOT}/.openma/skills`;
+/** In-sandbox Skill root under `/oma/skills` (ADR 0016), outside the task workspace. */
+const WORK_SKILLS_ROOT = SESSION_SKILLS_ROOT;
 
 /** Memory facts for the stores the Environment Work materializer attached.
  * It materializes each Session memory_store resource at its published
