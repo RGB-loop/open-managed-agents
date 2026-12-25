@@ -13,17 +13,23 @@ import { createSpritesSandbox, type SpritesClientPort, type SpriteSdkPort } from
 import { DaytonaSandbox } from "../../../packages/sandbox-adapter-daytona/src/daytona.js";
 
 // Seed only the optional SDK boundary; exec, destroy and egress stay real.
-function allocatedDaytonaSandbox(state: {
+async function allocatedDaytonaSandbox(state: {
   creates: number; deletes: number; commands: string[];
   beforeCommand?(command: string): Promise<void>;
 }) {
-  const sandbox = new DaytonaSandbox({ sessionId: session.id, apiKey: "fake-test-key", logger: { log() {}, warn() {} } });
+  let allocated = false;
   const sdk = {
     create: async () => {
       state.creates++;
       return {
         id: `sandbox_${state.creates}`,
         process: { executeCommand: async (command: string) => {
+          if (command === "pwd") {
+            return { exitCode: 0, result: "", artifacts: { stdout: "/workspace\n" } };
+          }
+          if (!allocated && command.includes("mkdir -p") && command.includes("/oma")) {
+            return { exitCode: 0, result: "", artifacts: { stdout: "" } };
+          }
           state.commands.push(command);
           await state.beforeCommand?.(command);
           const stdout = command.includes("EGRESS_READY:")
@@ -38,9 +44,13 @@ function allocatedDaytonaSandbox(state: {
     },
     delete: async () => { state.deletes++; },
   };
-  const boundary = sandbox as unknown as { daytona: typeof sdk; sandboxPromise: ReturnType<typeof sdk.create> };
-  boundary.daytona = sdk;
-  boundary.sandboxPromise = sdk.create();
+  const sandbox = new DaytonaSandbox({
+    sessionId: session.id,
+    client: sdk,
+    logger: { log() {}, warn() {} },
+  });
+  await sandbox.readFile("/dev/null");
+  allocated = true;
   return sandbox;
 }
 import { createSessionClockRegistry, type SessionEvent } from "@open-managed-agents/shared";
@@ -292,7 +302,7 @@ describe("DefaultNodeManagedSessionRunner", () => {
           placeholders: async (scope) => scope.vaultIds.includes("vlt_a")
             ? { GITHUB_TOKEN: "__cap_managed__" } : { GITLAB_TOKEN: "__cap_managed__" },
           relay: { endpoint: "https://control.example" },
-          issueToken: async () => generateSandboxToken(),
+          issueToken: async () => ({ token: generateSandboxToken(), egressCaCert: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n" }),
         });
       },
       outcomes: { evaluate: async () => { throw new Error("unused"); } },
@@ -633,7 +643,7 @@ describe("DefaultNodeManagedSessionRunner", () => {
     let warm = false;
     let refreshError: unknown;
     const runner = adapterRefreshRunner(async () => {
-      const sandbox = allocatedDaytonaSandbox(daytonaSdk);
+      const sandbox = await allocatedDaytonaSandbox(daytonaSdk);
       await sandbox.exec("allocate initial");
       return sandbox;
     }, async ({ sandbox }) => {
@@ -641,7 +651,8 @@ describe("DefaultNodeManagedSessionRunner", () => {
       try {
         await prepareSandboxEgress({
           sandbox, scope: { workspaceId: "workspace_01", sessionId: session.id, vaultIds: ["vault_test"] },
-          relay: { endpoint: "https://example.test" }, issueToken: async () => "fake-token",
+          relay: { endpoint: "https://example.test" },
+          issueToken: async () => ({ token: "fake-token", egressCaCert: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n" }),
           placeholders: async () => { resolving.resolve(); return lookup.promise; },
         });
       } catch (error) { refreshError = error; throw error; }
@@ -724,7 +735,8 @@ describe("DefaultNodeManagedSessionRunner", () => {
       if (failRefresh) throw new Error("refresh failure");
       await prepareSandboxEgress({
         sandbox, registerCleanup, scope: { workspaceId: "workspace_01", sessionId: session.id, vaultIds: ["vault_test"] },
-        relay: { endpoint: "https://example.test" }, issueToken: async () => "fake-token",
+        relay: { endpoint: "https://example.test" },
+        issueToken: async () => ({ token: "fake-token", egressCaCert: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n" }),
         placeholders: async () => ({ TOKEN: "placeholder" }),
       });
     });
@@ -1325,7 +1337,7 @@ describe("DefaultNodeManagedSessionRunner", () => {
     {
       result: "allow" as const,
       expectedContent: [{ type: "text" as const, text: "command completed" }],
-      expectedIsError: false,
+      expectedIsError: undefined,
       expectedExecutions: 1,
     },
     {
@@ -1431,8 +1443,9 @@ describe("DefaultNodeManagedSessionRunner", () => {
         id: "event_confirmation_02",
         type: "agent.tool_result",
         tool_use_id: toolUse.id,
+        parent_event_id: toolUse.id,
         content: verdict.expectedContent,
-        is_error: verdict.expectedIsError,
+        ...(verdict.expectedIsError ? { is_error: true } : {}),
         processed_at: "2026-08-26T03:45:00.001Z",
       },
       {
@@ -1944,5 +1957,92 @@ describe("DefaultNodeManagedSessionRunner", () => {
     await started;
     runner.cancel({ workspaceId: "workspace_01", sessionId: session.id, reason: "session_stopped" });
     await expect(pending).rejects.toThrow("session_stopped");
+  });
+
+  it("executes approved always_ask host-orchestration tools (call_agent_*) in-turn instead of routing to the durable tool worker", async () => {
+    const modulePath = new URL("../../../packages/control-plane-node/src/lib/node-managed-session-runner.ts", import.meta.url).href;
+    const runnerModule = await import(/* @vite-ignore */ modulePath) as {
+      DefaultNodeManagedSessionRunner: RunnerConstructor;
+    };
+    const { InMemoryToolRequestStore } = await import("@open-managed-agents/session-runtime-contract/tool-dispatch");
+    const toolStore = new InMemoryToolRequestStore();
+    const confirmedCalls: string[] = [];
+    const emitted: Array<{ type?: string; tool_use_id?: string }> = [];
+    const runner = new runnerModule.DefaultNodeManagedSessionRunner({
+      sessionClocks: createSessionClockRegistry(),
+      outcomes: { evaluate: async () => { throw new Error("unexpected outcome evaluation"); } },
+      confirmedTools: {
+        execute: async ({ toolUse }) => {
+          confirmedCalls.push(toolUse.name);
+          return { content: "delegated-ok", isError: false };
+        },
+      },
+      toolDispatch: { store: toolStore, parkAfterEnqueue: true },
+      buildSandbox: async () => ({
+        exec: async () => "exit=0\n",
+        readFile: async () => "",
+        writeFile: async () => "",
+      }) as SandboxExecutor,
+      buildModel: async () => ({}),
+      buildTools: async () => ({
+        call_agent_helper: {
+          metadata: { openmaHostOrchestration: true },
+          execute: async () => "delegated-ok",
+        },
+      }),
+      buildHarness: () => ({ run: async () => {} }),
+      buildHarnessContext: async (input) => input,
+      clock: { now: () => new Date("2026-08-26T04:00:00.000Z") },
+      ids: (() => { let n = 0; return { nextEventId: () => `evt_host_orch_${++n}` }; })(),
+    });
+    const historyEvents: SessionEventView[] = [
+      {
+        id: "evt_u1",
+        type: "user.message",
+        content: [{ type: "text", text: "delegate" }],
+        processedAt: "2026-08-26T04:00:00.000Z",
+      },
+      {
+        id: "tu_call_agent_1",
+        type: "agent.tool_use",
+        name: "call_agent_helper",
+        input: { message: "hi" },
+        evaluatedPermission: "ask",
+        processedAt: "2026-08-26T04:00:01.000Z",
+      },
+      {
+        id: "evt_idle_ask",
+        type: "session.status_idle",
+        stopReason: { type: "requires_action", eventIds: ["tu_call_agent_1"] },
+        processedAt: "2026-08-26T04:00:02.000Z",
+      },
+    ];
+    const confirmEvent: SessionEventView = {
+      id: "evt_confirm_1",
+      type: "user.tool_confirmation",
+      toolUseId: "tu_call_agent_1",
+      result: "allow",
+      processedAt: "2026-08-26T04:00:03.000Z",
+    };
+    await runner.start({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+      environment,
+      initialEvents: [],
+    });
+    await runner.accept({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+      environment,
+      initialEvents: [],
+      events: [confirmEvent],
+      historyEvents: [...historyEvents, confirmEvent],
+      output: async (frame) => { emitted.push(frame as { type?: string; tool_use_id?: string }); },
+    });
+    expect(confirmedCalls).toEqual(["call_agent_helper"]);
+    expect(await toolStore.listPublishable({ workspaceId: "workspace_01", sessionId: session.id })).toEqual([]);
+    expect(emitted.some((e) => e.type === "agent.tool_result" && e.tool_use_id === "tu_call_agent_1")).toBe(true);
   });
 });

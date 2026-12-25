@@ -1,21 +1,24 @@
 import type { NativeWorkProcess, NativeWorkCheckpoint, NativeWorkIO } from "./cf-native-work-process";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxExecutor,
-  SandboxRuntimeCapabilities,
-  SandboxRuntimeHandle,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
-  ProcessHandle,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxExecutor,
+  type SandboxRuntimeCapabilities,
+  type SandboxRuntimeHandle,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
+  type ProcessHandle,
 } from "@open-managed-agents/sandbox";
 import type { Env } from "@open-managed-agents/shared";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
+import { isEnvironmentWorkTokenShaped } from "@open-managed-agents/domain/environment-work";
 import { r2FilesCredentials } from "./r2-files-credentials";
 import { log, logError, sessionOutputsPrefix } from "@open-managed-agents/shared";
 import { cloudflareWorkspaceMountPrefix } from "@open-managed-agents/managed-runtime-cloudflare";
+import type { OutboundNetworkingPolicy } from "./cf-outbound-networking";
 import type {
   OmaMountBucketRequest,
   OmaProvisionResult,
@@ -40,7 +43,6 @@ export interface CloudflareSandboxImage {
   workdir?: string;
 }
 
-const CLOUDFLARE_DEFAULT_WORKSPACE_ROOT = "/workspace";
 const BINDING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
 /** Validate an /init `sandbox_image` and look up its container namespace.
@@ -90,6 +92,13 @@ export class CloudflareSandbox
   private processEnv: Record<string, string> = {};
   private outboundRequired = false;
   private controlPlaneHostname: string | null = null;
+  private lastOutboundOpts: {
+    environmentId?: string;
+    workId?: string;
+    tokenSha256?: string;
+    required?: boolean;
+    networking?: OutboundNetworkingPolicy;
+  } | null = null;
   private readonly image: CloudflareSandboxImage | null;
   private readonly namespace: unknown;
   private readonly namespaceError: unknown;
@@ -129,7 +138,16 @@ export class CloudflareSandbox
   /** ADR 0016: the catalog entry's declared workdir, else /workspace. The
    * CF SDK cannot report the image WORKDIR, so the operator declares it. */
   async resolveWorkspaceRoot(): Promise<string> {
-    return this.workdir ?? CLOUDFLARE_DEFAULT_WORKSPACE_ROOT;
+    return this.effectiveWorkspaceRoot();
+  }
+
+  private effectiveWorkspaceRoot(): string {
+    return this.workdir ?? DEFAULT_WORKSPACE_ROOT;
+  }
+
+  private resolvePath(path: string): string {
+    if (path.startsWith("/") || this.workdir === null) return path;
+    return `${this.workdir}/${path}`;
   }
 
   private async getSandbox() {
@@ -283,7 +301,7 @@ export class CloudflareSandbox
     // container never receives bucket credentials.
     return {
       bucket: bucketName,
-      mountPath: "/workspace",
+      mountPath: this.effectiveWorkspaceRoot(),
       options: {
         endpoint: fuse.endpoint,
         provider: "r2",
@@ -400,12 +418,12 @@ export class CloudflareSandbox
     // Earlier swallowed errors made silent backup failures look identical
     // to "no backup needed" from the perspective of the next session.
     const backup = await sandbox.createBackup({
-      dir: "/workspace",
+      dir: this.effectiveWorkspaceRoot(),
       name: opts.name,
       ttl: opts.ttlSec,
       // Skip the obvious bloat. node_modules can be 100s of MB and is
       // re-installable. Same for build caches.
-      excludes: ["node_modules", ".cache", "__pycache__", ".next", "target"],
+      excludes: ["node_modules", ".cache", "__pycache__", ".next", "target", ".oma-egress"],
       // If /workspace is a git repo, respect .gitignore — it covers
       // build artifacts the project itself declared as expendable.
       gitignore: true,
@@ -658,7 +676,7 @@ export class CloudflareSandbox
     // NOT claim authority. The trusted dispatcher must validate the current
     // reservation; runner ACK/CAS remains the execution admission barrier.
     const delivery = managedMcpProxyFromWorkEnvironment(environment);
-    if (!delivery || delivery.gatewayBaseUrl !== origin.origin || !delivery.sessionsToken.startsWith("sk-ant-req-v1.")) throw new TypeError("Work runner requires an origin-bound Work delivery");
+    if (!delivery || delivery.gatewayBaseUrl !== origin.origin || !isEnvironmentWorkTokenShaped(delivery.sessionsToken)) throw new TypeError("Work runner requires an origin-bound Work delivery");
     const sandbox = await this.getSandbox();
     if (typeof sandbox.restrictOutboundToHosts !== "function" || typeof sandbox.startProcess !== "function") throw new Error("Work runner requires network enforcement and managed process launch");
     await sandbox.restrictOutboundToHosts([origin.hostname]);
@@ -668,7 +686,7 @@ export class CloudflareSandbox
     if (input.resources && typeof sandbox.startNativeWorkProcess !== "function") throw new Error("Native Work resource launch capability unavailable");
     const process = typeof sandbox.startNativeWorkProcess === "function"
       ? await sandbox.startNativeWorkProcess("exec " + shellQuote(command), environment, input.resources)
-      : await sandbox.startProcess("exec " + shellQuote(command), { env: environment, cwd: "/workspace", environmentMode: "replace" });
+      : await sandbox.startProcess("exec " + shellQuote(command), { env: environment, cwd: this.effectiveWorkspaceRoot(), environmentMode: "replace" });
     if (!process?.id || typeof process.kill !== "function" || typeof process.getStatus !== "function") throw new Error("Work runner dispatch is unconfirmed");
     return { id: process.id, pid: process.pid, kill: (signal: string) => process.kill(signal), getStatus: () => process.getStatus() };
   }
@@ -710,6 +728,75 @@ export class CloudflareSandbox
       };
     } catch {
       return null; // fallback to exec
+    }
+  }
+
+  /**
+   * Launch an installed `OPENMA_WORK_MODE=tool-worker` process inside the container
+   * so `sandbox_local` tools execute without blocking SessionDO or exposing Vault secrets.
+   */
+  async startToolWorker(input: {
+    workspaceId: string;
+    sessionId: string;
+    controlPlaneBaseUrl: string;
+    token: string;
+    command?: string;
+    workspacePath?: string;
+    leaseTtlMs?: number;
+    idleMs?: number;
+  }): Promise<Pick<ProcessHandle, "id" | "pid" | "kill" | "getStatus"> | null> {
+    if (!input.workspaceId || !input.sessionId) {
+      throw new TypeError("Tool worker requires workspaceId and sessionId");
+    }
+    if (!input.token.startsWith("oma_tw_v1.")) {
+      throw new TypeError("Tool worker requires an oma_tw_v1. session token");
+    }
+    let origin: URL;
+    try {
+      origin = new URL(input.controlPlaneBaseUrl);
+      if ((origin.protocol !== "http:" && origin.protocol !== "https:") || origin.username || origin.password) {
+        throw new Error("invalid protocol or credentials");
+      }
+    } catch {
+      throw new TypeError("Tool worker controlPlaneBaseUrl must be an HTTP(S) origin");
+    }
+    const command = input.command ?? this.env.OPENMA_WORK_RUNNER_COMMAND ?? "/opt/openma/bin/openma-acp-work-item";
+    if (!/^\/[A-Za-z0-9_./-]+$/u.test(command) || command.split("/").includes("..")) {
+      throw new TypeError("Tool worker command must be an installed absolute path");
+    }
+    if (this.controlPlaneHostname !== origin.hostname) {
+      await this.setOutboundContext({
+        ...(this.lastOutboundOpts ?? {}),
+        tenantId: input.workspaceId,
+        sessionId: input.sessionId,
+        controlPlaneBaseUrl: origin.origin,
+      });
+    }
+    const sandbox = await this.getSandbox();
+    if (typeof sandbox.startProcess !== "function") return null;
+    try {
+      const workspacePath = input.workspacePath ?? this.effectiveWorkspaceRoot();
+      const proc = await sandbox.startProcess("exec " + shellQuote(command), {
+        env: {
+          OPENMA_WORK_MODE: "tool-worker",
+          OPENMA_CONTROL_PLANE_URL: origin.origin,
+          OPENMA_SESSION_ID: input.sessionId,
+          OPENMA_TOOL_WORKER_TOKEN: input.token,
+          OPENMA_WORKSPACE_PATH: workspacePath,
+          ...(input.leaseTtlMs !== undefined ? { OPENMA_TOOL_WORKER_LEASE_TTL_MS: String(input.leaseTtlMs) } : {}),
+          ...(input.idleMs !== undefined ? { OPENMA_TOOL_WORKER_IDLE_MS: String(input.idleMs) } : {}),
+        },
+        cwd: workspacePath,
+      });
+      if (!proc?.id || typeof proc.kill !== "function" || typeof proc.getStatus !== "function") return null;
+      return {
+        id: proc.id,
+        pid: proc.pid,
+        kill: (signal: string) => proc.kill(signal),
+        getStatus: () => proc.getStatus(),
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -799,7 +886,7 @@ export class CloudflareSandbox
       process = await sandbox.startProcess(
         `exec 3<>${shellQuote(stdinPath)}; exec ${command} <&3 3>&-`,
         {
-          cwd: spec.cwd,
+          cwd: spec.cwd ?? (this.workdir ?? undefined),
           env: {
             ...this.processEnv,
             ...this.getSecretsForCommand(spec.command),
@@ -871,10 +958,11 @@ export class CloudflareSandbox
     })) {
       if (value !== undefined) env[key] = value;
     }
+    const cwd = spec.cwd ?? (this.workdir ?? undefined);
     const command = `exec ${duplexCommand(spec)}`;
     const process = await sandbox.spawnDuplex({
       command,
-      ...(spec.cwd !== undefined ? { cwd: spec.cwd } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
       env,
     });
     const [stdin, stdout, stderr] = await Promise.all([
@@ -904,8 +992,9 @@ export class CloudflareSandbox
 
   async readFile(path: string): Promise<string> {
     const sandbox = await this.getSandbox();
+    const resolved = this.resolvePath(path);
     try {
-      const result = await sandbox.readFile(path, { encoding: "utf-8" });
+      const result = await sandbox.readFile(resolved, { encoding: "utf-8" });
       // Handle both string and {success, content} shapes
       if (typeof result === "string") return result;
       if ((result as { success?: boolean }).success === false) {
@@ -913,27 +1002,29 @@ export class CloudflareSandbox
       }
       return (result as { content: string }).content;
     } catch (err: any) {
-      console.warn(`[sandbox.readFile] FAILED path=${path} err=${err?.message || err}`);
+      console.warn(`[sandbox.readFile] FAILED path=${resolved} err=${err?.message || err}`);
       throw new Error(`readFile(${path}) failed: ${err?.message || err}`);
     }
   }
 
   async writeFile(path: string, content: string): Promise<string> {
     const sandbox = await this.getSandbox();
+    const resolved = this.resolvePath(path);
     try {
-      const result = await sandbox.writeFile(path, content);
+      const result = await sandbox.writeFile(resolved, content);
       if (result && (result as { success?: boolean }).success === false) {
         throw new Error(`SDK returned success=false: ${JSON.stringify(result)}`);
       }
       return "ok";
     } catch (err: any) {
-      console.warn(`[sandbox.writeFile] FAILED path=${path} err=${err?.message || err}`);
+      console.warn(`[sandbox.writeFile] FAILED path=${resolved} err=${err?.message || err}`);
       throw new Error(`writeFile(${path}) failed: ${err?.message || err}`);
     }
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
     const sandbox = await this.getSandbox();
+    const resolved = this.resolvePath(path);
     // Encode to base64 client-side and ask the sandbox to decode. Avoids any
     // UTF-8 reinterpretation of the bytes in flight. The SDK's encoding hint
     // tells the sandbox how to interpret the string we send.
@@ -947,13 +1038,13 @@ export class CloudflareSandbox
     }
     const b64 = btoa(bin);
     try {
-      const result = await sandbox.writeFile(path, b64, { encoding: "base64" });
+      const result = await sandbox.writeFile(resolved, b64, { encoding: "base64" });
       if (result && (result as { success?: boolean }).success === false) {
         throw new Error(`SDK returned success=false: ${JSON.stringify(result)}`);
       }
       return "ok";
     } catch (err: any) {
-      console.warn(`[sandbox.writeFileBytes] FAILED path=${path} err=${err?.message || err}`);
+      console.warn(`[sandbox.writeFileBytes] FAILED path=${resolved} err=${err?.message || err}`);
       throw new Error(`writeFileBytes(${path}) failed: ${err?.message || err}`);
     }
   }
@@ -988,12 +1079,14 @@ export class CloudflareSandbox
     tokenSha256?: string;
     required?: boolean;
     controlPlaneBaseUrl?: string;
+    /** Compiled Environment networking policy enforced by OmaOutbound (#295). */
+    networking?: OutboundNetworkingPolicy;
   }): Promise<void> {
     if (!opts.tenantId || !opts.sessionId) {
       throw new Error("Cloudflare outbound context requires tenantId and sessionId");
     }
-    this.outboundRequired = opts.required === true;
-    if (this.outboundRequired && this.env.MAIN_MCP === undefined) {
+    const nextRequired = opts.required === true;
+    if (nextRequired && this.env.MAIN_MCP === undefined) {
       throw new Error("Cloudflare required credential egress needs MAIN_MCP");
     }
     let controlPlane: URL | null = null;
@@ -1007,7 +1100,15 @@ export class CloudflareSandbox
         throw new Error("Cloudflare control-plane base URL must use HTTP(S)");
       }
     }
-    this.controlPlaneHostname = controlPlane?.hostname ?? null;
+    const nextControlPlaneHostname = controlPlane?.hostname ?? null;
+    const nextOutboundOpts = {
+      environmentId: opts.environmentId,
+      workId: opts.workId,
+      tokenSha256: opts.tokenSha256,
+      required: nextRequired,
+      ...(opts.networking === undefined ? {} : { networking: opts.networking }),
+    };
+    let bound = false;
     try {
       const sandbox = await this.getSandbox();
       const hasFn = typeof sandbox.setOutboundHandler === "function";
@@ -1015,50 +1116,60 @@ export class CloudflareSandbox
         `[sandbox] setOutboundContext tenant=${opts.tenantId.slice(0, 8)} sid=${opts.sessionId.slice(0, 12)} hasFn=${hasFn}`,
       );
       if (!hasFn) {
-        if (this.outboundRequired) {
+        if (nextRequired) {
           throw new Error("Cloudflare Sandbox does not expose setOutboundHandler");
         }
-        return;
-      }
-      await sandbox.setOutboundHandler("inject_vault_creds", {
-        tenantId: opts.tenantId,
-        environmentId: opts.environmentId,
-        sessionId: opts.sessionId,
-        workId: opts.workId,
-        tokenSha256: opts.tokenSha256,
-        required: this.outboundRequired,
-      });
-      if (typeof sandbox.setOutboundByHost === "function") {
-        const context = {
+      } else {
+        await sandbox.setOutboundHandler("inject_vault_creds", {
           tenantId: opts.tenantId,
           environmentId: opts.environmentId,
           sessionId: opts.sessionId,
           workId: opts.workId,
           tokenSha256: opts.tokenSha256,
-          required: this.outboundRequired,
-          controlPlaneOrigin: controlPlane?.origin,
-        };
-        const bindings = [
-          sandbox.setOutboundByHost("api.github.com", "github_auth", context),
-          sandbox.setOutboundByHost("github.com", "github_auth", context),
-        ];
-        if (controlPlane) {
-          bindings.push(sandbox.setOutboundByHost(
-            controlPlane.hostname,
-            "openma_control_plane",
-            context,
-          ));
+          required: nextRequired,
+          ...(opts.networking === undefined ? {} : { networking: opts.networking }),
+        });
+        if (typeof sandbox.setOutboundByHost === "function") {
+          const context = {
+            tenantId: opts.tenantId,
+            environmentId: opts.environmentId,
+            sessionId: opts.sessionId,
+            workId: opts.workId,
+            tokenSha256: opts.tokenSha256,
+            required: nextRequired,
+            controlPlaneOrigin: controlPlane?.origin,
+            ...(opts.networking === undefined ? {} : { networking: opts.networking }),
+          };
+          const bindings = [
+            sandbox.setOutboundByHost("api.github.com", "github_auth", context),
+            sandbox.setOutboundByHost("github.com", "github_auth", context),
+          ];
+          if (controlPlane) {
+            bindings.push(sandbox.setOutboundByHost(
+              controlPlane.hostname,
+              "openma_control_plane",
+              context,
+            ));
+          }
+          await Promise.all(bindings);
+        } else if (controlPlane && nextRequired) {
+          throw new Error("Cloudflare Sandbox does not expose setOutboundByHost");
         }
-        await Promise.all(bindings);
-      } else if (controlPlane && this.outboundRequired) {
-        throw new Error("Cloudflare Sandbox does not expose setOutboundByHost");
+        console.log(`[sandbox] setOutboundHandler bound (RPC mode)`);
       }
-      console.log(`[sandbox] setOutboundHandler bound (RPC mode)`);
+      bound = true;
     } catch (err) {
       console.error(
         `[sandbox] setOutboundContext failed: ${(err as Error).message ?? err}`,
       );
-      if (this.outboundRequired) throw err;
+      if (nextRequired) throw err;
+    }
+    if (bound) {
+      // Commit outbound state only after validation and RPC binding succeed so
+      // a thrown validation/RPC error never leaves torn outbound settings.
+      this.outboundRequired = nextRequired;
+      this.controlPlaneHostname = nextControlPlaneHostname;
+      this.lastOutboundOpts = nextOutboundOpts;
     }
   }
 
@@ -1103,6 +1214,7 @@ export class CloudflareSandbox
         await Promise.all(bindings);
       }
       this.controlPlaneHostname = null;
+      this.lastOutboundOpts = null;
     } catch (err) {
       console.error(
         `[sandbox] revokeOutboundContext failed work=${opts.workId.slice(0, 12)} generation=${opts.generation}: ${(err as Error).message ?? err}`,
@@ -1126,13 +1238,14 @@ export class CloudflareSandbox
     if (!opts.tenantId || !opts.environmentId || !opts.sessionId) return;
     try {
       const sandbox = (await this.getSandbox()) as unknown as {
-        setBackupContext?: (ctx: { tenantId: string; environmentId: string; sessionId: string }) => Promise<void>;
+        setBackupContext?: (ctx: { tenantId: string; environmentId: string; sessionId: string; workdir?: string }) => Promise<void>;
       };
       if (typeof sandbox.setBackupContext !== "function") return;
       await sandbox.setBackupContext({
         tenantId: opts.tenantId,
         environmentId: opts.environmentId,
         sessionId: opts.sessionId,
+        ...(this.workdir !== null ? { workdir: this.workdir } : {}),
       });
     } catch (err) {
       console.error(
@@ -1176,6 +1289,9 @@ export class CloudflareSandbox
     // a role in the hang loop).
     this.sandboxPromise = null;
     this.mounted = false;
+    this.outboundRequired = false;
+    this.controlPlaneHostname = null;
+    this.lastOutboundOpts = null;
   }
 
   /**

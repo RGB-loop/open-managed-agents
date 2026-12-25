@@ -17,7 +17,12 @@ export type ManagedRuntimeProviderId =
   | "sprites"
   | "vercel"
   | "modal"
-  | "superserve";
+  | "superserve"
+  | "mabox"
+  | "sandboxplease"
+  | "boxd"
+  | "opensandbox"
+  | "groundbox";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -117,8 +122,8 @@ const profiles = [
       orphanReap: "host-managed",
     },
     workspace: {
-      strategies: ["checkpoint_restore"],
-      durability: "durable",
+      strategies: ["ephemeral"],
+      durability: "unavailable",
     },
     outputs: {
       strategies: ["final_collect"],
@@ -129,16 +134,16 @@ const profiles = [
       available: [
         "http_bridge",
         "argv_sse_process",
+        "interactive_stdin_without_pty",
         "workspace_file_io",
-        "workspace_tar_checkpoint",
       ],
       unavailable: [
-        "interactive_stdin_without_pty",
         "provider_lease",
+        "workspace_checkpoint",
         "process_memory_checkpoint",
       ],
     },
-    reason: "Node reaches an operator-deployed official Cloudflare Sandbox Bridge; OpenMA retains Work and fencing authority.",
+    reason: "Node reaches an operator-deployed HTTP adapter compatible with Cloudflare Sandbox SDK 0.x Bridge routes; OpenMA retains Work and fencing authority. The adapter is not the Cloudflare Sandbox SDK 1.0 native path.",
   },
   {
     id: "e2b",
@@ -436,6 +441,206 @@ const profiles = [
       unavailable: ["portable_workspace_checkpoint", "stable_process_memory_checkpoint"],
     },
     reason: "The managed Superserve driver uses the official SDK's retained pause/resume lifecycle, token-rotating reconnect, full-duplex commands, provider-side secret substitution, strict egress policy, and owner-validated idempotent deletion. OpenMA remains the Work/fence authority; provider retention is not advertised as a portable checkpoint.",
+  },
+  {
+    id: "mabox",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "native_binary_fs_rpc",
+        "pause_resume_preserves_processes_and_files",
+        "portable_checkpoint_cow_fork",
+        "sandbox_sdk_v2_lifecycle",
+        "airgapped_vsock_egress_proxy",
+      ],
+      unavailable: ["native_host_memory_store_mount"],
+    },
+    reason: "The mabox adapter speaks mabox's HTTP control plane and native 3-pipe Virtio-VSOCK / Edge WebSocket stdio directly with zero external SDK dependencies, implementing FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard).",
+  },
+  {
+    id: "sandboxplease",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "provider-specific",
+      hardTerminate: "supported",
+      orphanReap: "provider-specific",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "best_effort",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "duplex_process_over_exec",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "binary_file_io",
+        "sandbox_sdk_v2_lifecycle",
+        "provider_pause_resume",
+        "provider_snapshot",
+        "idle_timeout_reclaim",
+      ],
+      unavailable: [
+        "native_stdin",
+        "provider_labels",
+        "provider_lease_renewal",
+        "provider_firewall_update",
+        "process_memory_checkpoint",
+      ],
+    },
+    reason: "SandboxPlease routes one API to several sandbox providers. Its exec has no stdin and no detached mode, so live processes run detached with a FIFO for stdin, written by one exec per write, and output streamed by a tail exec. Pause and snapshots depend on the provider the sandbox runs on; orphans end on the idle timeout because SandboxPlease has no labels to list by.",
+  },
+  {
+    id: "boxd",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime"],
+      durability: "best_effort",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "isolated_vm_per_session",
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "hibernate_and_wake_preserves_processes_and_files",
+        "sandbox_sdk_v2_lifecycle",
+        "label_based_orphan_listing",
+      ],
+      unavailable: [
+        "portable_workspace_checkpoint",
+        "process_memory_checkpoint",
+        "environment_snapshot",
+        "provider_firewall",
+        "native_storage_mount",
+      ],
+    },
+    reason: "The boxd adapter runs each Session in its own isolated boxd machine through the official @boxd-sh/sdk and implements Sandbox SDK v2 with explicit degradation: pause hibernates the machine in place and attach wakes it (kind self), checkpoint returns kind self because boxd snapshots are not mapped, environment snapshots are omitted, and storage and egress use the sandbox-port-kit defaults with no provider firewall. A retained machine is not advertised as a portable checkpoint; OpenMA remains the Work/fence authority.",
+  },
+  {
+    id: "opensandbox",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "official_opensandbox_sdk",
+        "duplex_process_relay",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "binary_file_io",
+        "sandbox_sdk_v2_lifecycle",
+        "provider_pause_resume_within_ttl",
+        "portable_filesystem_snapshot",
+        "workspace_scoped_environment_snapshot",
+        "label_based_orphan_listing",
+        "provider_network_policy",
+        "selectable_native_credential_vault",
+      ],
+      unavailable: [
+        "process_memory_checkpoint",
+        "paused_ttl_freeze",
+        "runtime_default_action_flip",
+        "native_vault_expiring_credentials",
+        "native_vault_multiple_substitutions",
+      ],
+    },
+    reason: "The OpenSandbox adapter uses the official @alibaba-group/opensandbox SDK with explicit Docker, Kubernetes, or Fast backend configuration and implements FullHarnessSandboxPort and Sandbox SDK v2. Pause retains processes on Docker/Fast and files only on Kubernetes, and expires at absolute expires_at; snapshots poll until Ready and produce a changed handle on restore. Egress defaults to OpenMA gateway substitution and supports opt-in OpenSandbox Credential Vault via native.egress (single non-expiring substitution, revoked before snapshot and teardown).",
+  },
+  {
+    id: "groundbox",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "isolated_vm_per_session",
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "pause_resume_retained_runtime",
+        "portable_snapshot_and_environment_cache",
+        "provider_egress_allowlist",
+        "sandbox_sdk_v2_lifecycle",
+        "label_based_orphan_listing",
+      ],
+      unavailable: [
+        "process_memory_checkpoint",
+        "native_storage_mount",
+      ],
+    },
+    reason: "The groundbox adapter runs each Session in its own isolated Groundbox microVM through @groundbox/sdk and implements FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard) with native egress allowlists and portable snapshots; OpenMA remains the Work/fence authority.",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 

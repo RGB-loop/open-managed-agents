@@ -5,7 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./tenants": "./src/tenants.ts"
+    "./tenants": "./src/tenants.ts",
+    "./local-agent": "./src/local-agent.ts",
+    "./local-worker": "./src/local-worker.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
@@ -29,7 +31,6 @@
     "@open-managed-agents/deployment-store-sql": "workspace:*",
     "@open-managed-agents/domain": "workspace:*",
     "@open-managed-agents/dream-store-sql": "workspace:*",
-    "@open-managed-agents/dreams-store": "workspace:*",
     "@open-managed-agents/email": "workspace:*",
     "@open-managed-agents/environment-work-store": "workspace:*",
     "@open-managed-agents/environment-work-store-sql": "workspace:*",
@@ -97,13 +98,13 @@
     "@open-managed-agents/vault-forward": "workspace:*",
     "@open-managed-agents/vault-store-sql": "workspace:*",
     "@open-managed-agents/vaults-store": "workspace:*",
-    "ai": "^7.0.179",
+    "ai": "^7.1.15",
     "chokidar": "^4.0.0",
     "effect": "3.22.1",
     "fflate": "^0.8.2",
     "hono": "^4.7.0",
     "nanoid": "^5.1.0",
-    "tar": "7.5.22",
+    "tar": "8.1.2",
     "zod": "4.3.6"
   }
 }

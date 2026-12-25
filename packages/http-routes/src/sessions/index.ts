@@ -16,9 +16,12 @@ import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import type { Context } from "hono";
 import {
+  formatTrajectory,
   generateFileId,
   generateEventId,
   guessSessionOutputMime,
+  parseTrajectoryFormat,
+  TRAJECTORY_FORMATS,
 } from "@open-managed-agents/shared";
 import type {
   AgentConfig,
@@ -27,6 +30,7 @@ import type {
   EnvironmentConfig,
   SessionEvent,
   SessionResource,
+  Trajectory,
   UserMessageEvent,
 } from "@open-managed-agents/shared";
 import {
@@ -78,6 +82,69 @@ export interface OutputsAdapter {
   } | null>;
   /** Cascade-delete on session DELETE — best-effort. */
   deleteAll(tenantId: string, sessionId: string): Promise<void>;
+}
+
+export interface SessionCreateAdmissionDecisionLike {
+  type: "admitted" | "invalid_request" | "rate_limited" | "payment_required" | "admission_denied";
+  message?: string;
+  balanceCents?: number;
+  status?: number;
+  body?: Record<string, unknown>;
+}
+
+/**
+ * Convert a `SessionCreateAdmissionDecision` into an HTTP `{ status, body }`
+ * rejection suitable for `SessionLifecycleHooks.preCreateGate` (or `null` when
+ * admitted). Preserves custom status and JSON body for `admission_denied`.
+ */
+export function sessionCreateDecisionToHttpRejection(
+  decision: SessionCreateAdmissionDecisionLike,
+): { status: number; body: Record<string, unknown> } | null {
+  if (decision.type === "admitted") return null;
+  if (decision.type === "invalid_request") {
+    return {
+      status: 400,
+      body: {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: decision.message ?? "Invalid session create request",
+        },
+      },
+    };
+  }
+  if (decision.type === "rate_limited") {
+    return {
+      status: 429,
+      body: { error: decision.message ?? "Rate limit exceeded" },
+    };
+  }
+  if (decision.type === "payment_required") {
+    return {
+      status: 402,
+      body: {
+        error: decision.message ?? "Session creation refused",
+        balance_cents: decision.balanceCents ?? 0,
+      },
+    };
+  }
+  const status =
+    typeof decision.status === "number"
+    && Number.isInteger(decision.status)
+    && decision.status >= 400
+    && decision.status <= 599
+      ? decision.status
+      : 429;
+  return {
+    status,
+    body: decision.body ?? {
+      type: "error",
+      error: {
+        type: "admission_denied",
+        message: decision.message ?? "Session creation denied",
+      },
+    },
+  };
 }
 
 export interface SessionLifecycleHooks {
@@ -195,6 +262,12 @@ export interface SessionRoutesDeps {
    *  optional — Node leaves them undefined and the package degrades
    *  gracefully (no-op). */
   lifecycle?: SessionLifecycleHooks;
+  /** Optional fallback for `/v1/oma/sessions/:id/trajectory` when the session
+   *  lives in the official Managed Sessions store instead of legacy sessions. */
+  loadManagedTrajectory?: (input: {
+    tenantId: string;
+    sessionId: string;
+  }) => Promise<{ trajectory: Trajectory; totalCostUsd?: number } | null>;
 }
 
 function resolveRouter(
@@ -381,7 +454,13 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         environmentId: envId ?? "",
         isLocalRuntime: agentIsLocalRuntime,
       });
-      if (gate) return c.json(gate.body as object, gate.status as 402);
+      if (gate) {
+        const status =
+          Number.isInteger(gate.status) && gate.status >= 400 && gate.status <= 599
+            ? gate.status
+            : 429;
+        return c.json(gate.body as object, status as 429);
+      }
     }
 
     if (!envId) {
@@ -944,6 +1023,17 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
 
   // ── Trajectory ────────────────────────────────────────────────────────
   app.get("/:id/trajectory", async (c) => {
+    const rawFormat = c.req.query("format");
+    const format = parseTrajectoryFormat(rawFormat);
+    if (format === null) {
+      return c.json(
+        {
+          error: `Invalid format '${rawFormat}'; expected one of ${TRAJECTORY_FORMATS.join("|")}.`,
+        },
+        400,
+      );
+    }
+
     const services = resolveServices(deps.services, c);
     const router = resolveRouter(deps.router, c);
     const id = c.req.param("id");
@@ -951,43 +1041,41 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       tenantId: c.var.tenant_id,
       sessionId: id,
     });
-    if (!sess) return c.json({ error: "Session not found" }, 404);
     try {
-      const trajectory = await router.getTrajectory(sess as never, {
-        fetchEnvironmentConfig: () =>
-          deps.loadEnvironment
-            ? deps.loadEnvironment({
-                tenantId: c.var.tenant_id,
-                environmentId: (sess as unknown as { environment_id: string }).environment_id,
-              })
-            : Promise.resolve(null),
-      });
-      return c.json(trajectory);
+      let trajectory: Trajectory | null = null;
+      let totalCostUsd: number | undefined;
+      if (sess) {
+        trajectory = (await router.getTrajectory(sess as never, {
+          fetchEnvironmentConfig: () =>
+            deps.loadEnvironment
+              ? deps.loadEnvironment({
+                  tenantId: c.var.tenant_id,
+                  environmentId: (sess as unknown as { environment_id: string }).environment_id,
+                })
+              : Promise.resolve(null),
+        })) as Trajectory;
+      } else if (deps.loadManagedTrajectory) {
+        const loaded = await deps.loadManagedTrajectory({
+          tenantId: c.var.tenant_id,
+          sessionId: id,
+        });
+        if (loaded) {
+          trajectory = loaded.trajectory;
+          totalCostUsd = loaded.totalCostUsd;
+        }
+      }
+      if (!trajectory) return c.json({ error: "Session not found" }, 404);
+      return c.json(
+        formatTrajectory(
+          trajectory,
+          format,
+          totalCostUsd !== undefined ? { totalCostUsd } : undefined,
+        ),
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return c.json({ error: msg }, 500);
     }
-  });
-
-  // ── Queued inputs (AMA) ───────────────────────────────────────────────
-  // GET /v1/sessions/:id/pending is intentionally removed: queued turn
-  // inputs are events rows with `processed_at` null and are listed through
-  // GET /v1/sessions/:id/events (wire seq null until promoted in place).
-  //
-  // DELETE /v1/sessions/:id/pending/:event_id — OMA extension: remove one
-  // queued user.* event before it runs (Backchat queue "remove"). Kept as
-  // a one-release cancel shim; it marks the null-processed row cancelled.
-  app.delete("/:id/pending/:event_id", async (c) => {
-    const services = resolveServices(deps.services, c);
-    const router = resolveRouter(deps.router, c);
-    const sessionId = c.req.param("id");
-    const sess = await services.sessions.get({ tenantId: c.var.tenant_id, sessionId });
-    if (!sess) return c.json({ error: "Session not found" }, 404);
-    const result = await router.cancelPending(sessionId, c.req.param("event_id"));
-    return new Response(result.body, {
-      status: result.status,
-      headers: { "content-type": "application/json" },
-    });
   });
 
   // ── LLM call body fetch ───────────────────────────────────────────────

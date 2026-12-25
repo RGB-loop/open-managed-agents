@@ -6,7 +6,25 @@
 // reads the environment itself.
 
 import type { McpOAuthPresetClient, McpOAuthPresetKey } from "@open-managed-agents/managed-agents-adapters-http";
+import {
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
+  serializeWorkspaceQuotaPolicyForDiagnostics,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
+} from "@open-managed-agents/domain/usage-pricing";
 import type { SandboxImageCatalog } from "@open-managed-agents/sandbox";
+
+import type { NodeRole } from "./lib/node-role-layers.js";
+
+export type { NodeRole, NodeRoleCapabilities } from "./lib/node-role-layers.js";
+export { NODE_ROLES, parseNodeRole, resolveNodeRoleCapabilities } from "./lib/node-role-layers.js";
+export {
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
+};
 
 export type NodeEnvironment = Readonly<Record<string, string | undefined>>;
 
@@ -26,6 +44,36 @@ export type RealtimeFanoutMode = "memory" | "pg-notify" | "sql-poll";
 export interface RealtimeFanoutConfig {
   mode: RealtimeFanoutMode;
   pollIntervalMs: number;
+}
+
+/**
+ * How session-execution wakeups reach Node workers (#589).
+ *
+ *  - `auto`:     `memory` on single-replica SQLite/in-process realtime,
+ *                `sql` on shared SQL (PostgreSQL/MySQL) or replicated realtime.
+ *                If `components.sessionWakeupQueue` is injected, native queue
+ *                mode is selected automatically.
+ *  - `memory`:   in-process `Queue<SessionExecutionWakeupMessage>` (zero 1s
+ *                execution-table polling on idle workers).
+ *  - `sql`:      durable `queue_messages` table fallback across PG/MySQL/SQLite.
+ *  - `external`: requires an injected `components.sessionWakeupQueue` broker
+ *                adapter; fails closed at startup if omitted.
+ *  - `poll`:     legacy 1s `managed_session_executions` worker polling fallback.
+ */
+export type SessionWakeupQueueMode = "auto" | "memory" | "sql" | "external" | "poll";
+
+export interface SessionWakeupQueueConfig {
+  mode: SessionWakeupQueueMode;
+  /** Bounded outbox publisher / reconciler interval in ms (default 15_000). */
+  reconcileIntervalMs: number;
+  /** Max executions published per bounded outbox scan (default 50). */
+  reconcileBatchSize: number;
+  /** SQL queue adapter poll cadence in ms (default 250). */
+  sqlPollIntervalMs: number;
+  /** SQL queue adapter visibility lease timeout in ms (default 60_000). */
+  visibilityTimeoutMs: number;
+  /** Max delivery attempts before dead-lettering (default 5). */
+  maxRetries: number;
 }
 
 export type DatabaseConfig =
@@ -48,8 +96,27 @@ export type BlobBackendConfig =
       conditionalCreate?: "if-none-match" | "oss-forbid-overwrite";
     };
 
+export interface NodeUsageConfig {
+  /**
+   * OMA_VIRTUAL_UNIT_PRICES: optional operator virtual-unit pricing catalog
+   * (deterministic integer picodollars).
+   */
+  virtualUnitPricing?: VirtualUnitPricingCatalog;
+  /**
+   * OMA_WORKSPACE_QUOTA: optional per-workspace budget/quota policy.
+   * Absent: admit-all with zero storage reads.
+   */
+  workspaceQuota?: WorkspaceQuotaPolicy;
+  /**
+   * OMA_WORKSPACE_QUOTA_ON_ERROR: `"fail_open"` (default) or `"fail_closed"`.
+   */
+  quotaOnError?: "fail_open" | "fail_closed";
+}
+
 export interface NodeConfig {
   processMode: NodeProcessMode;
+  /** Composable runtime role (`OMA_ROLE`, ADR 0019). Defaults to `"all"`. */
+  role?: NodeRole;
   database: DatabaseConfig;
   auth: {
     disabled: boolean;
@@ -70,6 +137,8 @@ export interface NodeConfig {
   };
   /** MEMORY_QUEUE: "disabled" turns off the SQL-backed memory ingestion queue. */
   memoryQueue: "auto" | "disabled";
+  /** SESSION_WAKEUP_QUEUE: queue-backed session execution wakeup configuration (#589). */
+  sessionWakeupQueue?: SessionWakeupQueueConfig;
   realtime: RealtimeFanoutConfig;
   /** "model" curates with the Dream workspace's own model card; "dedup" is offline. */
   dreamCurator: "model" | "dedup";
@@ -78,6 +147,7 @@ export interface NodeConfig {
     concurrency: number;
     leaseTtlMs?: number;
     progressTimeoutMs?: number;
+    reconcileIntervalMs?: number;
   };
   workspace: {
     strategy: "ephemeral" | "checkpoint_restore";
@@ -155,6 +225,8 @@ export interface NodeConfig {
      */
     images?: SandboxImageCatalog;
   };
+  /** Optional white-box virtual-unit pricing and workspace quota admission settings. */
+  usage?: NodeUsageConfig;
 }
 
 /**
@@ -204,5 +276,18 @@ export function redactNodeConfig(config: NodeConfig): Record<string, unknown> {
       Object.entries(config.mcpOAuthPresets).map(([key, preset]) => [key, { clientId: preset!.clientId, clientSecret: "***" }]),
     ),
     email: config.email === null ? null : { ...config.email, pass: mask(config.email.pass) },
+    ...(config.usage !== undefined && {
+      usage: {
+        ...(config.usage.virtualUnitPricing !== undefined && {
+          virtualUnitPricing: config.usage.virtualUnitPricing,
+        }),
+        ...(config.usage.workspaceQuota !== undefined && {
+          workspaceQuota: serializeWorkspaceQuotaPolicyForDiagnostics(config.usage.workspaceQuota),
+        }),
+        ...(config.usage.quotaOnError !== undefined && {
+          quotaOnError: config.usage.quotaOnError,
+        }),
+      },
+    }),
   };
 }

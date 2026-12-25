@@ -1,7 +1,9 @@
+export { SQL_CLIENT_BRAND, isSqlClient } from "./ports";
 export type {
   SqlClient,
   SqlTransaction,
   SqlRowLockCapability,
+  SqlRowLockRunOptions,
   SqlRowLockTransactions,
   SqlStatement,
   SqlExecMeta,
@@ -19,7 +21,12 @@ export type {
 // dependencies; their drivers are optional peers and loaded only by the
 // corresponding createXxxClient factory.
 export { createBetterSqlite3SqlClient } from "./adapters/better-sqlite3";
-export { createPostgresSqlClient } from "./adapters/postgres";
+export {
+  createHyperdrivePostgresSqlClient,
+  createPostgresSqlClient,
+  type CreatePostgresSqlClientOptions,
+  type HyperdriveBindingLike,
+} from "./adapters/postgres";
 export {
   createMysql2SqlClient,
   Mysql2SqlClient,

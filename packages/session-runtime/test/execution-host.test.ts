@@ -63,12 +63,15 @@ function store(overrides: Partial<SessionExecutionStorePort> = {}) {
       fence: proof,
       interruptRequestedAt: null,
     })),
+    release: vi.fn(async () => ({
+      type: "released" as const,
+      execution: current,
+    })),
     settle: vi.fn(async (input) => ({
       type: "settled" as const,
       execution: { ...current, state: input.outcome },
     })),
     requestInterrupt: vi.fn(),
-    cancelQueued: vi.fn(),
     steerPendingExecution: vi.fn(),
     listQueued: vi.fn(async () => []),
     cancelSession: vi.fn(),

@@ -16,8 +16,9 @@ import { createRequire } from "node:module";
 import type { NodeSandboxProvider } from "./sandbox-provider.js";
 
 /**
- * Vendor SDK each provider's adapter imports at runtime. `boxrun` speaks HTTP
- * to an external `boxlite serve` and has no client SDK.
+ * Vendor SDK each provider's adapter imports at runtime. `boxrun` and `mabox`
+ * speak HTTP to external servers (`boxlite serve` / `mabox dev`) and have no
+ * client SDK.
  */
 export const SANDBOX_PROVIDER_SDK_PACKAGES: Partial<Record<NodeSandboxProvider, string>> = {
   sprites: "@fly/sprites",
@@ -26,6 +27,9 @@ export const SANDBOX_PROVIDER_SDK_PACKAGES: Partial<Record<NodeSandboxProvider, 
   daytona: "@daytonaio/sdk",
   opensandbox: "@alibaba-group/opensandbox",
   e2b: "e2b",
+  groundbox: "@groundbox/sdk",
+  sandboxplease: "sandboxplease",
+  boxd: "@boxd-sh/sdk",
 };
 
 export function sandboxProviderSdkMissingMessage(provider: NodeSandboxProvider, packageName: string, cause: unknown): string {
@@ -42,18 +46,24 @@ export type SandboxSdkResolver = (adapterModulePath: string, packageName: string
 
 const resolveFromAdapter: SandboxSdkResolver = (adapterModulePath, packageName) => {
   const fromMainNode = createRequire(import.meta.url);
-  // E2B is imported by main-node and injected into createE2BSandboxFactory,
+  // E2B is imported by main-node and injected into createE2BV2Adapter,
   // rather than imported by the adapter. Check that exact install context.
   if (packageName === "e2b") return fromMainNode.resolve(packageName);
   // pnpm nests dependencies per package, so resolving from this file would miss
   // an SDK that lives in the adapter's own node_modules (or is a devDependency
   // of it, as `@boxlite-ai/boxlite` and `@alibaba-group/opensandbox` are).
-  return createRequire(fromMainNode.resolve(adapterModulePath)).resolve(packageName);
+  // In bundled distributions (`@openma/server`), internal adapter packages are
+  // bundled in, so fall back to resolving the vendor SDK from this module.
+  try {
+    return createRequire(fromMainNode.resolve(adapterModulePath)).resolve(packageName);
+  } catch {
+    return fromMainNode.resolve(packageName);
+  }
 };
 
 /**
  * Throws when the selected provider needs a vendor SDK that cannot be resolved.
- * Providers without an SDK (`boxrun`) and the local test adapter pass through.
+ * Providers without an SDK (`boxrun`, `mabox`) and the local test adapter pass through.
  */
 export function assertSandboxProviderSdk(
   selection: { provider: NodeSandboxProvider | "test-local-subprocess"; modulePath: string },

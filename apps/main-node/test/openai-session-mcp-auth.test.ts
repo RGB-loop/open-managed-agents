@@ -107,12 +107,11 @@ describe("Session MCP responses with real workspace authentication (#540)", () =
         if (saved) await expect(f.other.sessions.create(body)).rejects.toMatchObject({ status: 404 });
         expect(await counts()).toEqual(before);
         if (headerMode === "nonempty") {
-          // Existing runtime capability boundary, not a response-mapper failure.
-          await expect(f.owner.sessions.create(body)).rejects.toMatchObject({ status: 501, error: { code: "unsupported_feature", param: "agent.tools.0.transport.headers" } });
+          // Sensitive and malformed headers are rejected BEFORE admission with zero side effects.
           if (!saved) {
             const sensitive = { ...body, agent: { ...agent, tools: [{ ...agent.tools[0]!, transport: { ...transport, headers: { Authorization: "inline-private-token" } } }] } };
             const rejected = await f.owner.sessions.create(sensitive).then(() => { throw new Error("Expected rejection"); }, error => error as APIError);
-            expect(rejected).toMatchObject({ status: 501, error: { code: "unsupported_feature" } });
+            expect(rejected).toMatchObject({ status: 400, error: { code: "sensitive_mcp_header", param: "agent.tools.0.transport.headers" } });
             expect(JSON.stringify(rejected.error)).not.toContain("inline-private-token");
             const malformed = await fetch(`${f.base}/openai/v1/agents/sessions`, {
               method: "POST", headers: { authorization: "Bearer mcp-test-owner", "OpenAI-Beta": "agents=v1", "content-type": "application/json" },
@@ -120,12 +119,10 @@ describe("Session MCP responses with real workspace authentication (#540)", () =
             });
             expect(malformed.status).toBe(400);
             expect(await malformed.text()).not.toContain("inline-private-token");
+            expect(await counts()).toEqual(before);
+            expect(f.modelCalls()).toBe(0);
+            expect(f.mcp.state.counts["tools/call"] ?? 0).toBe(beforeCalls);
           }
-          expect(await counts()).toEqual(before);
-          expect(f.modelCalls()).toBe(0);
-          expect(f.mcp.state.counts["tools/call"] ?? 0).toBe(beforeCalls);
-          if (saved) expect((await f.owner.retrieve(saved.id)).tools).toEqual([expect.objectContaining({ transport })]);
-          return;
         }
         const session = await f.owner.sessions.create(body);
         const expected = [expect.objectContaining({ transport: { type: "http", server_url: transport.server_url } })];
@@ -138,7 +135,8 @@ describe("Session MCP responses with real workspace authentication (#540)", () =
         await expect.poll(async () => (await f.owner.sessions.turns.list(session.id)).data, { timeout: 30_000 }).toEqual([expect.objectContaining({ status: "completed" })]);
         const items = (await f.owner.sessions.items.list(session.id)).data;
         expect(items.filter(item => item.type === "message" && item.role === "user")).toEqual([expect.objectContaining({ content: [{ type: "input_text", text: body.input }] })]);
-        expect(await counts()).toEqual(before.map(n => n + 1));
+        // Durable MCP tool dispatch runs an initial turn plus a post-tool continuation execution.
+        expect(await counts()).toEqual([before[0]! + 1, before[1]! + 1, before[2]! + 2]);
         expect((f.mcp.state.counts["tools/call"] ?? 0) - beforeCalls).toBe(1);
         expect(f.modelCalls()).toBe(2); // One tool call, then one final response.
         // HTTP requests may also include non-RPC traffic; do not assume the
@@ -150,6 +148,11 @@ describe("Session MCP responses with real workspace authentication (#540)", () =
         expect(upstreamCalls).toHaveLength(1);
         const upstream = upstreamCalls[0]!;
         expect(upstream.headers.get("authorization")).toBe("Bearer local-vault-secret");
+        if (headerMode === "nonempty") {
+          expect(upstream.headers.get("x-workspace-tag")).toBe("keep-this-option");
+        } else {
+          expect(upstream.headers.get("x-workspace-tag")).toBeNull();
+        }
         expect(JSON.stringify([...upstream.headers])).not.toContain("mcp-test-owner");
         await expect(f.other.sessions.retrieve(session.id)).rejects.toMatchObject({ status: 404 });
         await expect(f.other.sessions.update(session.id, { metadata: { stolen: "yes" } })).rejects.toMatchObject({ status: 404 });
@@ -157,7 +160,7 @@ describe("Session MCP responses with real workspace authentication (#540)", () =
         expect((await f.other.sessions.list({ agent_id: session.agent.id })).data).toEqual([]);
         await expect(f.client("invalid").beta.agents.sessions.retrieve(session.id)).rejects.toMatchObject({ status: 401 });
         await expect(f.client("invalid").beta.agents.sessions.list()).rejects.toMatchObject({ status: 401 });
-        if (saved) expect((await f.owner.retrieve(saved.id)).tools).toEqual([expect.objectContaining({ transport: { ...transport, headers: {} } })]);
+        if (saved) expect((await f.owner.retrieve(saved.id)).tools).toEqual([expect.objectContaining({ transport: { ...transport, headers: transport.headers ?? {} } })]);
       } finally { await f.dispose(); }
     }, 60_000);
   }

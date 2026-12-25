@@ -1,6 +1,6 @@
 import { e2bNativeMountCommand } from "./native-mount";
 import { executionIdentity } from "./execution-identity";
-import { e2bMountControlDirectory } from "./native-drain";
+import { e2bMountControlDirectory, e2bNativeDrainCommand } from "./native-drain";
 // Native Sandbox SDK v2 adapter for E2B (design §0.1 / §0.2). Reuses the
 // v1 executor (E2BSandboxExecutor) as the runtime; the SDK module is
 // injected so Workers can bundle it statically.
@@ -20,12 +20,14 @@ import { e2bMountControlDirectory } from "./native-drain";
 //                deleteEnvironmentSnapshot = Sandbox.deleteSnapshot
 // release        Sandbox.kill; discard = Sandbox.deleteSnapshot
 // list           Sandbox.list filtered by metadata
-// storage        objectStorage given: rclone FUSE mounts for Memory and
-//                outputs (native), each verified after mounting; omitted:
-//                no native storage (generic sync)
+// storage        objectStorage given: rclone-oma FUSE mounts over the control
+//                plane's File API authenticated by the per-attempt sandbox
+//                token (OPENMA_SANDBOX_TOKEN), each verified after mounting;
+//                omitted: no native storage (control-plane copy sync)
 // not found → "gone" / SandboxGoneError; 429 / 503 → RetryableSandboxError
 
 import {
+  PLATFORM_ROOT,
   RetryableSandboxError,
   SandboxGoneError,
   type Acquired,
@@ -37,12 +39,12 @@ import {
   type EnvironmentSnapshotRef,
 } from "@open-managed-agents/sandbox";
 import type { FirewallRules } from "@open-managed-agents/sandbox-port-kit/firewall";
-import type { ObjectStoreCredentialPort } from "@open-managed-agents/sandbox-port-kit/object-storage";
 import { SESSION_OUTPUTS_DIR } from "@open-managed-agents/sandbox-port-kit/object-storage";
 import { SandboxAssemblyError, type SandboxAdapterPort, type SandboxVendorPort } from "@open-managed-agents/sandbox-port-kit/ports";
 import {
   E2BSandboxExecutor,
   createE2BSandbox,
+  probeE2BWorkspaceRoot,
   type E2BConnectionOptions,
   type E2BCreateOptions,
   type E2BModule,
@@ -86,18 +88,21 @@ export interface E2BV2AdapterOptions {
   /** Hosts the platform itself needs from inside the sandbox (object
    * storage, ...). Added to every allowlist. */
   channels?: string[];
-  /** Native storage: rclone FUSE mounts for Memory Stores and for
-   * /mnt/session/outputs, each over prefix-scoped temporary credentials
-   * minted from its own bucket's parent key (a parent key only reaches its
-   * own bucket). Omitted = no native storage: createSandboxPorts composes
-   * createSyncStorage, which copies Memory in and out and uploads outputs at
-   * turn boundaries. */
+  /** Native storage: `rclone-oma` FUSE mounts for Memory Stores and for
+   * /mnt/session/outputs over the control plane's File API authenticated by
+   * the current execution attempt's unified sandbox token (`oma_sbx_`). No R2
+   * or S3 credentials ever enter the sandbox. Omitted = no native storage:
+   * createSandboxPorts composes createSyncStorage, which copies Memory in and
+   * out and uploads outputs at turn boundaries. */
   objectStorage?: E2BObjectStorageOptions;
   /** The runtime's s3fs bucket (v1 executor mountMemoryStore /
    * mountSessionOutputs) for compositions whose own storage Port calls
    * them (the Node control plane). Omitted = those calls fail. */
   memoryBucket?: E2BSandboxOptions["memoryBucket"];
   managedBootstrap?: E2BSandboxOptions["managedBootstrap"];
+  /** Creation readiness probes; the 10 x 1s default can be too tight for
+   * providers whose envd rejects calls right after create. */
+  readiness?: E2BSandboxOptions["readiness"];
 }
 
 /** The Session scope storage calls receive (this package does not depend on
@@ -105,34 +110,37 @@ export interface E2BV2AdapterOptions {
 type StorageScope = Parameters<SandboxStoragePort<E2BSandboxExecutor>["attach"]>[0]["scope"];
 
 export interface E2BObjectStorageOptions {
-  /** Memory bucket: Memory Store `<storeId>/` prefixes. */
-  memory: ObjectStoreCredentialPort;
-  /** Files bucket: the Session outputs prefix. */
-  outputs: ObjectStoreCredentialPort;
   /** Key prefix of a Session's outputs in the files bucket. */
   outputsPrefix(scope: StorageScope): string;
-  /** Lifetime of each minted credential (default 1 h). A mount is re-minted
-   * and remounted at the next attach or sync once less than half is left. */
-  ttlSeconds?: number;
+  /** File API gateway endpoint for the pinned `rclone-oma` remote.
+   * The endpoint is passed to the root mount process through
+   * `OMA_GATEWAY_ENDPOINT`, never as a secret-bearing command argument.
+   * The current Session id is passed separately as `OMA_SESSION_ID`. */
+  gatewayEndpoint: string;
+  /** The current execution attempt's unified sandbox token (`oma_sbx_`).
+   * Prefer a provider callback so the token remains in control-plane memory
+   * until the mount starts. It is passed only as `OPENMA_SANDBOX_TOKEN` in the
+   * root `rclone-oma` process environment and never written to a config file
+   * or argv. */
+  sandboxToken: string | ((sandbox?: object | string) => string | Promise<string>);
 }
 
 const DEFAULT_RETRY_AFTER_MS = 1_000;
 
 /** `setup` creating the platform mount points. A base template's default
- * user cannot create directories under /mnt, so the setup runs as root
+ * user cannot create directories under /mnt or /oma, so the setup runs as root
  * (with `user: "root"` for every later call). */
-export const E2B_SANDBOX_DIRECTORIES = "mkdir -p /workspace /mnt/session/outputs /mnt/memory";
+export const E2B_SANDBOX_DIRECTORIES = `mkdir -p /workspace ${PLATFORM_ROOT} /mnt/session/outputs /mnt/memory`;
 /** Copy-sync needs only directories. Managed data-root ownership is established
  * centrally during allocation/restore, shared by Node and CF compositions. */
 export const E2B_MANAGED_SYNC_SETUP = E2B_SANDBOX_DIRECTORIES;
-/** `setup` for native storage: the mount points plus rclone + FUSE. */
-export const E2B_SANDBOX_SETUP = [
+/** Setup contract for the gateway-backed OMA remote. The pinned
+ * `/usr/local/bin/rclone-oma` binary is built from packages/rclone-oma and is
+ * deliberately not downloaded or replaced at runtime. */
+export const E2B_OMA_SANDBOX_SETUP = [
   E2B_SANDBOX_DIRECTORIES,
-  "if ! command -v rclone >/dev/null 2>&1 || ! command -v fusermount3 >/dev/null 2>&1; then",
-  "  if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone fuse3 >/dev/null;",
-  "  elif command -v apk >/dev/null 2>&1; then apk add --no-cache rclone fuse3 >/dev/null;",
-  "  else echo 'no package manager to install rclone' >&2; exit 1; fi",
-  "fi",
+  "test -x /usr/local/bin/rclone-oma || { echo 'rclone-oma is required for OMA gateway mounts' >&2; exit 1; }",
+  "command -v fusermount3 >/dev/null 2>&1 || { echo 'fuse3 is required for OMA gateway mounts' >&2; exit 1; }",
 ].join("\n");
 
 export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapterPort<E2BSandboxExecutor> {
@@ -148,6 +156,7 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
   const executorOptions = {
     ...connection,
     ...(options.managedBootstrap === undefined ? {} : { managedBootstrap: options.managedBootstrap }),
+    ...(options.readiness === undefined ? {} : { readiness: options.readiness }),
     ...(options.user === undefined ? {} : { user: options.user }),
     ...(options.memoryBucket === undefined ? {} : { memoryBucket: options.memoryBucket }),
     lifetimeMs: options.leaseMs,
@@ -163,7 +172,9 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
   async function prepare(runtime: E2BSandboxExecutor): Promise<void> {
     // Only new allocations and filesystem restores enter here. Attaching or
     // resuming a live handle must not chmod active mounts/readonly resources.
-    const roots = "/workspace /mnt/session /mnt/session/outputs /mnt/memory";
+    const roots = [...new Set([runtime.workspaceRoot, PLATFORM_ROOT, "/mnt/session", "/mnt/session/outputs", "/mnt/memory"])]
+      .map(quote)
+      .join(" ");
     const identity = options.managedBootstrap ? await executionIdentity(runtime) : undefined;
     const guard = identity ? `for p in /mnt ${roots}; do test ! -L "$p" || exit 90; done\n` : "";
     const ownership = identity ? `\ninstall -d -m 755 -o ${identity.uid} -g ${identity.gid} ${roots}` : "";
@@ -208,7 +219,8 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
   async function connect(runtimeId: string): Promise<Acquired<E2BSandboxExecutor> | "gone"> {
     try {
       const sandbox = await sdk.Sandbox.connect(runtimeId, { ...connection, timeoutMs: options.leaseMs });
-      const runtime = new E2BSandboxExecutor(sandbox, executorOptions);
+      const workspaceRoot = await probeE2BWorkspaceRoot(sandbox, executorOptions);
+      const runtime = new E2BSandboxExecutor(sandbox, { ...executorOptions, workspaceRoot });
       return { runtime, handle: handleOf(runtime) };
     } catch (error) {
       if (isGone(error)) return "gone";
@@ -332,8 +344,8 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
 
   const vendor: SandboxVendorPort<E2BSandboxExecutor> = {
     sandboxIdentity: (runtime) => runtime.runtimeHandle().runtimeId,
-    /** Runs in /workspace, the logical root the generic implementations
-     * address relative paths from (the relay installer's .oma-egress). */
+    /** Runs in the resolved workspace root, the logical root generic
+     * implementations address relative paths from (the relay installer's .oma-egress). */
     async exec(runtime, cmd, opts) {
       let command = cmd;
       if (opts?.stdin !== undefined) {
@@ -341,7 +353,10 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
         await runtimeCall(() => runtime.writeFile(path, opts.stdin!));
         command = `(${cmd}) < ${path}; s=$?; rm -f ${path}; exit $s`;
       }
-      return runtimeCall(() => runtime.run(`cd /workspace 2>/dev/null; ${command}`, opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }));
+      const targetDir = /^[A-Za-z0-9_./-]+$/u.test(runtime.workspaceRoot)
+        ? runtime.workspaceRoot
+        : quote(runtime.workspaceRoot);
+      return runtimeCall(() => runtime.run(`cd ${targetDir} 2>/dev/null; ${command}`, opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }));
     },
     readFile: (runtime, path) => runtimeCall(() => runtime.readBytes(path)),
     async writeFile(runtime, path, bytes) {
@@ -362,46 +377,54 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
   };
 }
 
-/** Native storage: Memory Stores and /mnt/session/outputs as rclone FUSE
- * mounts over prefix-scoped, short-lived credentials. Parent keys never
- * enter the sandbox; the temporary credentials reach rclone only through
- * its process environment (RCLONE_S3_*), never its command line.
+/** Native storage: Memory Stores and /mnt/session/outputs as `rclone-oma` FUSE
+ * mounts over the control plane's File API authenticated exclusively by the
+ * current execution attempt's unified sandbox token (`OPENMA_SANDBOX_TOKEN`).
+ * No R2 or S3 credentials ever enter the sandbox; the token reaches
+ * `rclone-oma` only through its root process environment, never its command
+ * line or a config file.
  *
- * The remote is rooted at the credential's prefix and runs with
- * --s3-no-check-bucket, so nothing touches the bucket root: s3fs 1.90
- * (Debian 12) probed `GET /<bucket>/`, which a prefix-scoped credential
- * correctly gets 403 for, retried with SigV2 (R2: 401) and exited after
- * daemonizing, so its exit 0 left a plain local directory. A mount process
- * exiting 0 proves nothing: every mount is then verified (`mountpoint -q`
- * and a listing through FUSE, which needs a working credential) and any
- * failure fails attach (design §0.0 rule 16).
+ * A mount process exiting 0 proves nothing: every mount is verified right
+ * after startup (`mountpoint -q` and a listing through FUSE, which exercises
+ * the sandbox token against the gateway) and any failure fails attach
+ * (design §0.0 rule 16).
  *
- * Mounts are live, so sync only renews credentials (re-mint + remount once
- * less than half the TTL is left; rclone reads them only at start), and
- * detach unmounts everything. */
+ * Mounts are live; sync drains writable native VFS write-back queues at
+ * turn/checkpoint/stop boundaries, remounts when the attempt's sandbox token
+ * rotates, and detach unmounts everything. */
 export function e2bObjectStorage(
-  vendor: SandboxVendorPort<E2BSandboxExecutor>,
+  _vendor: SandboxVendorPort<E2BSandboxExecutor>,
   options: E2BObjectStorageOptions,
 ): SandboxStoragePort<E2BSandboxExecutor> {
-  const ttlSeconds = options.ttlSeconds ?? 3_600;
-  interface Mount { identity: string; expiresAt: number; issue(): ReturnType<ObjectStoreCredentialPort["issue"]>; readOnly: boolean }
+  const gatewayEndpoint = normalizeGatewayEndpoint(options.gatewayEndpoint);
+  if (typeof options.sandboxToken !== "string" && typeof options.sandboxToken !== "function") {
+    throw new TypeError("E2B OMA gateway mounts require both gatewayEndpoint and sandboxToken");
+  }
+  if (typeof options.sandboxToken === "string" && options.sandboxToken.trim() === "") {
+    throw new TypeError("E2B OMA gateway mounts require a non-empty sandboxToken");
+  }
+  interface Mount { identity: string; readOnly: boolean; gatewayRoot: string; remote: string; token: string }
   const mounted = new WeakMap<E2BSandboxExecutor, { owner: { uid: string; gid: string }; mounts: Map<string, Mount> }>();
-  const fresh = (mount: Mount) => mount.expiresAt - Date.now() > (ttlSeconds * 1_000) / 2;
   const asRoot = async (runtime: E2BSandboxExecutor, command: string, envs?: Record<string, string>) => {
-    // Storage traffic goes straight to the bucket, not through the agent's
-    // egress relay: rclone's S3 SDK rejects the relay's AWS_CA_BUNDLE.
+    // Storage traffic talks directly to the OMA File API gateway, not through
+    // the agent's Vault egress relay (no HTTPS_PROXY / AWS_CA_BUNDLE inherited).
     const result = await runtimeCall(() => runtime.run(command, { user: "root", timeoutMs: 60_000, sessionEnv: false, ...(envs === undefined ? {} : { envs }) }));
     if (result.exitCode !== 0) throw new Error(`E2B storage command failed (exit ${result.exitCode}): ${(result.stderr || result.stdout).slice(0, 300)}`);
   };
-  const mount = async (runtime: E2BSandboxExecutor, owner: { uid: string; gid: string }, target: string, entry: Mount) => {
-    const credentials = await entry.issue();
-    const remote = `:s3:${credentials.bucket}/${credentials.prefix.replace(/\/$/u, "")}`;
+  const tokenForMount = async (runtime: E2BSandboxExecutor): Promise<string> => {
+    const token = typeof options.sandboxToken === "function" ? await options.sandboxToken(runtime) : options.sandboxToken;
+    if (typeof token !== "string" || token.trim() === "") {
+      throw new Error("E2B OMA gateway mount token is empty");
+    }
+    return token;
+  };
+  const mount = async (runtime: E2BSandboxExecutor, owner: { uid: string; gid: string }, target: string, entry: Mount, sessionId: string, token: string) => {
+    const remote = `:oma:${entry.gatewayRoot}`;
     const control = e2bMountControlDirectory(target);
     const flags = [
       "--rc",
       "--rc-no-auth", // Unix socket is reachable only inside root-owned 0700 directories.
       `--rc-addr=unix://${control}/rc.sock`,
-      "--s3-no-check-bucket",
       "--allow-other",
       "--allow-non-empty",
       `--uid=${owner.uid}`,
@@ -409,22 +432,21 @@ export function e2bObjectStorage(
       "--vfs-cache-mode=writes",
       ...(entry.readOnly ? ["--read-only"] : []),
     ].map(quote).join(" ");
+    const envs: Record<string, string> = {
+      OMA_GATEWAY_ENDPOINT: gatewayEndpoint,
+      OMA_SESSION_ID: sessionId,
+      OPENMA_SANDBOX_TOKEN: token,
+    };
     await asRoot(
       runtime,
       `(mountpoint -q ${quote(target)} && (umount ${quote(target)} || umount -l ${quote(target)})) || true; `
         + `install -d -m 700 /run/oma-rclone ${quote(control)} && rm -f ${quote(control + "/rc.sock")} && mkdir -p ${quote(target)} || exit 90; `
-        + e2bNativeMountCommand(`rclone mount ${quote(remote)} ${quote(target)} ${flags}`, target, control),
-      {
-        RCLONE_S3_PROVIDER: "Cloudflare",
-        RCLONE_S3_ENDPOINT: credentials.endpoint,
-        RCLONE_S3_REGION: "auto",
-        RCLONE_S3_ACCESS_KEY_ID: credentials.accessKeyId,
-        RCLONE_S3_SECRET_ACCESS_KEY: credentials.secretAccessKey,
-        RCLONE_S3_SESSION_TOKEN: credentials.sessionToken,
-      },
+        + e2bNativeMountCommand(`/usr/local/bin/rclone-oma mount ${quote(remote)} ${quote(target)} ${flags}`, target, control),
+      envs,
     );
     await verifyMount(runtime, target);
-    entry.expiresAt = credentials.expiresAt;
+    entry.remote = remote;
+    entry.token = token;
   };
   /** The mount must be a FUSE mountpoint and its prefix listable through it. */
   const verifyMount = async (runtime: E2BSandboxExecutor, target: string) => {
@@ -442,38 +464,57 @@ export function e2bObjectStorage(
       await asRoot(input.runtime, `mkdir -p ${SESSION_OUTPUTS_DIR} /mnt/memory && chown ${quote(owner.uid + ":" + owner.gid)} ${SESSION_OUTPUTS_DIR}`);
       const state = mounted.get(input.runtime) ?? { owner, mounts: new Map<string, Mount>() };
       mounted.set(input.runtime, state);
-      const outputsPrefix = options.outputsPrefix(input.scope);
+      const outputsPrefix = options.outputsPrefix(input.scope).replace(/^\/+|\/+$/gu, "");
+      if (outputsPrefix === "") throw new Error("E2B outputsPrefix must be non-empty");
       const wanted: Array<[string, Mount]> = [[SESSION_OUTPUTS_DIR, {
         identity: `outputs:${outputsPrefix}`,
-        expiresAt: 0,
         readOnly: false,
-        issue: () => options.outputs.issue({ prefix: outputsPrefix, access: "read_write", ttlSeconds }),
+        gatewayRoot: `outputs/${outputsPrefix}`,
+        remote: `:oma:outputs/${outputsPrefix}`,
+        token: "",
       }]];
       for (const store of input.stores) {
         if (!/^[A-Za-z0-9._-]+$/u.test(store.storeName) || store.storeName.startsWith(".")) {
           throw new Error(`Unsafe Memory Store name: ${JSON.stringify(store.storeName)}`);
         }
+        const normalizedStoreId = store.storeId.replace(/^\/+|\/+$/gu, "");
+        if (normalizedStoreId === "") {
+          throw new Error(`Unsafe Memory Store id: ${JSON.stringify(store.storeId)}`);
+        }
         wanted.push([`/mnt/memory/${store.storeName}`, {
-          identity: `memory:${store.storeId}:${store.readOnly ? "ro" : "rw"}`,
-          expiresAt: 0,
+          identity: `memory:${normalizedStoreId}:${store.readOnly ? "ro" : "rw"}`,
           readOnly: store.readOnly,
-          issue: () => options.memory.issue({ prefix: `${store.storeId}/`, access: store.readOnly ? "read_only" : "read_write", ttlSeconds }),
+          gatewayRoot: `memory/${normalizedStoreId}`,
+          remote: `:oma:memory/${normalizedStoreId}`,
+          token: "",
         }]);
       }
+      const token = await tokenForMount(input.runtime);
       for (const [target, entry] of wanted) {
         input.signal.throwIfAborted();
         const current = state.mounts.get(target);
-        if (current !== undefined && current.identity === entry.identity && fresh(current)) continue;
-        await mount(input.runtime, state.owner, target, entry);
+        if (current !== undefined && current.identity === entry.identity && current.token === token) continue;
+        await mount(input.runtime, state.owner, target, entry, input.scope.sessionId, token);
         state.mounts.set(target, entry);
       }
     },
     async sync(input) {
       const state = mounted.get(input.runtime);
       if (state === undefined) return;
+      if (input.reason === "checkpoint" || input.reason === "turn_end" || input.reason === "before_stop") {
+        const drainMounts = [...state.mounts.entries()]
+          .filter(([, entry]) => !entry.readOnly)
+          .map(([target, entry]) => ({ target, remote: entry.remote, endpoint: gatewayEndpoint, sessionId: input.scope.sessionId }));
+        if (drainMounts.length > 0) {
+          input.signal.throwIfAborted();
+          await asRoot(input.runtime, e2bNativeDrainCommand(drainMounts));
+        }
+        return;
+      }
+      const token = await tokenForMount(input.runtime);
       for (const [target, entry] of state.mounts) {
         input.signal.throwIfAborted();
-        if (!fresh(entry)) await mount(input.runtime, state.owner, target, entry);
+        if (entry.token !== token) await mount(input.runtime, state.owner, target, entry, input.scope.sessionId, token);
       }
     },
     async detach(input) {
@@ -485,6 +526,19 @@ export function e2bObjectStorage(
       mounted.delete(input.runtime);
     },
   };
+}
+
+function normalizeGatewayEndpoint(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new TypeError("E2B OMA gateway mounts require both gatewayEndpoint and sandboxToken");
+  }
+  let endpoint: URL;
+  try { endpoint = new URL(value); }
+  catch { throw new TypeError("E2B OMA gatewayEndpoint must be a valid HTTP(S) URL"); }
+  if (!["http:", "https:"].includes(endpoint.protocol) || !endpoint.origin || endpoint.search || endpoint.hash || endpoint.username || endpoint.password) {
+    throw new TypeError("E2B OMA gatewayEndpoint must be an HTTP(S) URL without credentials, query, or fragment");
+  }
+  return endpoint.origin;
 }
 
 /** FirewallRules → E2B network config. allowOut wins over denyOut; denyOut

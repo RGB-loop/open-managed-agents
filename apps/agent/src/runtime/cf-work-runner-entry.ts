@@ -17,9 +17,10 @@ import { CloudflareSandbox } from "./sandbox";
 import { createE2BSessionSandbox } from "./e2b-session-sandbox";
 import { startE2BWorkProcess } from "./e2b-work-handoff";
 import { prepareCloudflareEnvironmentRuntime } from "./cloudflare-environment-cache";
+import { applyCloudflareEnvironmentPlainEnv } from "./environment-plain-env";
 import type { SessionSandboxStateStorage } from "./session-sandbox-do-state";
 import { environmentWorkSandboxTokenRef, createSqlEnvironmentWorkSandboxTokenStore } from "@open-managed-agents/sandbox-gateway-sql";
-import { issueSandboxToken } from "@open-managed-agents/sandbox-gateway";
+import { EGRESS_CA_CIPHER_PURPOSE, issueSandboxCredential } from "@open-managed-agents/sandbox-gateway";
 import type { SessionNetworking } from "@open-managed-agents/sandbox-port-kit";
 import type { EnvironmentWorkRuntimeDelivery } from "@open-managed-agents/runtime-resource-contract";
 
@@ -53,10 +54,11 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
     const inventory = parseInstalledHarnesses(inventoryRaw);
     const sql = new CfD1SqlClient(await buildCfTenantDbProvider(env).resolve(input.workspaceId));
     const cipher = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.secret");
+    const egressCaCipher = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE);
     const work = new SqlEnvironmentWorkStore(sql, { seal: async ({ plaintext }) => ({ ciphertext: await cipher.encrypt(plaintext) }), open: async ({ ciphertext }) => ({ plaintext: await cipher.decrypt(ciphertext) }) });
     let tokens = holders.get(env); if (!tokens) { tokens = attemptSandboxTokens(); holders.set(env, tokens); }
     stage = "authority";
-    const dispatcher = await createCfSqlWorkRunnerDispatch({ sql, work, controlPlaneOrigin: origin, command, tokens, installedHarnesses: inventoryRaw,
+    const dispatcher = await createCfSqlWorkRunnerDispatch({ sql, work, controlPlaneOrigin: origin, command, tokens, egressCaCipher, installedHarnesses: inventoryRaw,
       installedHarnessResolver: { async resolve({ pinnedSession, signal }) {
         signal.throwIfAborted();
         if (!inventory) return null;
@@ -71,7 +73,8 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
         log({ ...diagnostic, op: "work.dispatch.authorized", claim_generation: authority.generation }, "Work claim authorized");
         const setup = { environmentId: delivery.environmentId,
           packages: (authority.environment.config as { packages?: import("@open-managed-agents/sandbox").EnvironmentPackages }).packages ?? {},
-          acpRegistry: authority.agent?.registry };
+          acpRegistry: authority.agent?.registry,
+          ...(authority.agent?.pi_version === undefined ? {} : { acpPiVersion: authority.agent.pi_version }) };
         if (provider === "cloudflare") {
           const sandbox = new CloudflareSandbox(env, delivery.sessionId);
           sandbox.sessionOutputsMount({ tenantId: delivery.workspaceId, sessionId: delivery.sessionId });
@@ -82,6 +85,7 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
             && latest.ref.kind === "snapshot" && latest.ref.metadata?.kind === "container"
             ? { id: latest.ref.ref } : undefined;
           const resources = await prepareNativeWorkStorage({ env, sql, scope: delivery, runtime: sandbox, containerSnapshot, assertCurrent: authority.assertCurrent });
+          await applyCloudflareEnvironmentPlainEnv(sandbox, authority.environment.openma?.env);
           const preparedAcp = await prepareCloudflareEnvironmentRuntime({ runtime: sandbox, setup, agent: authority.agent, installedHarnesses: inventoryRaw, sessionId: delivery.sessionId, assertCurrent: authority.assertCurrent });
           const start = sandbox.startWorkRunner.bind(sandbox);
           return Object.assign(sandbox, { preparedAcp, startWorkRunner: (input: Parameters<CloudflareSandbox["startWorkRunner"]>[0]) => start({ ...input, resources }) });
@@ -95,7 +99,12 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
           await checkCfWorkLeaseRecovery({ sql, work, storage: owner.storage, scope: delivery, env, assertCurrent: authority.assertCurrent });
         }
         const attempt = environmentWorkSandboxTokenRef({ ...delivery, generation: authority.generation });
-        const token = (sandbox: object | string) => tokens!.relayDelivery(attempt, () => issueSandboxToken(createSqlEnvironmentWorkSandboxTokenStore(sql), attempt, { scope: "all" }), sandbox);
+        const credential = (sandbox: object | string) => tokens!.relayCredential(
+          attempt,
+          () => issueSandboxCredential(createSqlEnvironmentWorkSandboxTokenStore(sql), attempt, { scope: "all", egressCaCipher }),
+          sandbox,
+        );
+        const token = (sandbox: object | string) => credential(sandbox).then((issued) => issued.token);
         const sandbox = createE2BSessionSandbox({ env, storage: owner.storage, scope: () => delivery,
           networking: async () => (authority.environment.config as { networking?: SessionNetworking }).networking, fence: () => undefined, relayToken: async () => { throw new Error("Work cannot use a SessionExecution token"); },
           resourceStores: async (scope, generation) => {
@@ -106,8 +115,10 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
               return { storeName: name, storeId: mountStoreId, readOnly: fact.access === "read_only" };
             });
           },
-          workAuthority: { attempt, async isCurrent() { await authority.assertCurrent(); return true; }, token },
+          workAuthority: { attempt, async isCurrent() { await authority.assertCurrent(); return true; }, token, credential },
         });
+        await sandbox.mountSessionOutputs();
+        await applyCloudflareEnvironmentPlainEnv(sandbox, authority.environment.openma?.env);
         const runtime = await sandbox.runtime();
         log({ ...diagnostic, op: "work.e2b.resources.bootstrap", stores: (owner.storage.kv.get("e2b_sandbox_state") as { stores?: unknown } | undefined)?.stores }, "E2B Work mounted resource observation");
         await authority.assertCurrent();

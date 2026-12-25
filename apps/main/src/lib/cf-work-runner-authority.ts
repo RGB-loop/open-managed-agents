@@ -3,8 +3,8 @@ import type { EnvironmentWorkStore } from "@open-managed-agents/environment-work
 import { isCurrentEnvironmentWorkClaim } from "@open-managed-agents/environment-work-store";
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
-import { parseAcpRegistryRef } from "@open-managed-agents/acp-runtime/registry-pins";
-import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
+import { resolvePinnedAcpHarnessIdentity } from "@open-managed-agents/acp-runtime/registry-pins";
+import { environmentWorkSecretMatchesToken, isEnvironmentWorkTokenShaped, sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import type { Session } from "@open-managed-agents/domain/sessions";
 import type { EnvironmentWorkRuntimeDelivery } from "@open-managed-agents/runtime-resource-contract";
 
@@ -23,9 +23,9 @@ export function createCfWorkRunnerAuthority(input: {
     for (const value of [delivery.workspaceId, delivery.environmentId, delivery.sessionId, delivery.workId, delivery.workSecret]) if (typeof value !== "string" || !value.trim()) return null;
     if (delivery.apiBaseUrl !== input.controlPlaneOrigin) return null;
     const capability = managedMcpProxyFromWorkEnvironment({ ANTHROPIC_BASE_URL: delivery.apiBaseUrl, ANTHROPIC_WORK_SECRET: delivery.workSecret });
-    if (!capability || capability.gatewayBaseUrl !== input.controlPlaneOrigin || !capability.sessionsToken.startsWith("sk-ant-req-v1.")) return null;
+    if (!capability || capability.gatewayBaseUrl !== input.controlPlaneOrigin || !isEnvironmentWorkTokenShaped(capability.sessionsToken)) return null;
     const stored = await input.work.find(delivery);
-    if (!stored?.claim || !["queued", "starting", "active"].includes(stored.work.state) || stored.secret.sessionsToken !== capability.sessionsToken) return null;
+    if (!stored?.claim || !["queued", "starting", "active"].includes(stored.work.state) || !(await environmentWorkSecretMatchesToken(stored.secret, capability.sessionsToken))) return null;
     // Work control endpoints deliberately allow expired owners to receive
     // heartbeat 412/cleanup. Bootstrap has no such grace: reuse the row TTL.
     if (Date.parse(stored.claim.claimedAt) + stored.heartbeatTtlSeconds * 1000 <= (input.now?.() ?? new Date()).getTime()) return null;
@@ -42,8 +42,21 @@ export function createCfWorkRunnerAuthority(input: {
     if (!session || session.archivedAt !== null || session.environmentId !== delivery.environmentId || !environment || environment.archivedAt !== null) return null;
     const selection = sessionExecutionPlacement(environment, session);
     if (selection.authority !== "environment_work" || selection.harnessPlacement !== "in_sandbox") return null;
-    const registry = session.agent.openma?.acp?.agent.registry;
-    const harness = registry ? parseAcpRegistryRef(registry) : await input.installedHarnessResolver?.resolve({ scope: { workspaceId: delivery.workspaceId, environmentId: delivery.environmentId, sessionId: delivery.sessionId, workId: delivery.workId }, pinnedSession: session, signal });
+    const acpAgent = session.agent.openma?.acp?.agent;
+    const registry = acpAgent?.registry;
+    let harness: { id: string; version: string } | null | undefined;
+    if (registry) {
+      try {
+        harness = resolvePinnedAcpHarnessIdentity({
+          registry,
+          ...(acpAgent?.pi_version === undefined ? {} : { pi_version: acpAgent.pi_version }),
+        });
+      } catch {
+        return null;
+      }
+    } else {
+      harness = await input.installedHarnessResolver?.resolve({ scope: { workspaceId: delivery.workspaceId, environmentId: delivery.environmentId, sessionId: delivery.sessionId, workId: delivery.workId }, pinnedSession: session, signal });
+    }
     if (!harness?.id || !harness.version) return null;
     return { generation: stored.claim.generation, environment, session, harness };
   };
@@ -55,6 +68,7 @@ export async function createCfSqlWorkRunnerDispatch(input: Parameters<typeof cre
   command: string;
   installedHarnesses?: string;
   tokens: import("@open-managed-agents/sandbox-gateway").AttemptSandboxTokens;
+  egressCaCipher?: import("@open-managed-agents/sandbox-gateway").EgressCaCipher;
   sandbox: import("../../../agent/src/runtime/cf-work-runner-dispatch").CfWorkRunnerDispatchDependencies["sandbox"];
 }) {
   const { createCfWorkRunnerDispatch } = await import("../../../agent/src/runtime/cf-work-runner-dispatch");
@@ -62,6 +76,10 @@ export async function createCfSqlWorkRunnerDispatch(input: Parameters<typeof cre
   const { issueSandboxToken } = await import("@open-managed-agents/sandbox-gateway");
   return createCfWorkRunnerDispatch({ command: input.command, installedHarnesses: input.installedHarnesses, tokens: input.tokens, sandbox: input.sandbox,
     authorize: createCfWorkRunnerAuthority(input),
-    issueToken: (delivery, scope) => issueSandboxToken(createSqlEnvironmentWorkSandboxTokenStore(input.sql), environmentWorkSandboxTokenRef(delivery), { scope }),
+    issueToken: (delivery, scope) => issueSandboxToken(
+      createSqlEnvironmentWorkSandboxTokenStore(input.sql),
+      environmentWorkSandboxTokenRef(delivery),
+      { scope, ...(input.egressCaCipher === undefined ? {} : { egressCaCipher: input.egressCaCipher }) },
+    ),
   });
 }

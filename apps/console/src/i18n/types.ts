@@ -85,7 +85,6 @@ export interface Messages {
     memoryStores: string;
     modelCards: string;
     apiKeys: string;
-    localRuntimes: string;
     integrations: string;
     loops: string;
     bonds: string;
@@ -146,11 +145,17 @@ export interface Messages {
     handPlatformToAgent: string;
     installCli: string;
     installCliDesc: string;
+    installCliGlobalHint: string;
+    installCliNpxPrefix: string;
     mintApiKey: string;
     mintApiKeyDesc: string;
+    apiKeyEnvHint: string;
     generateApiKey: string;
     handItReins: string;
     handItReinsDesc: string;
+    copyAgentPrompt: string;
+    previewPrompt: string;
+    hidePrompt: string;
     recentSessions: string;
     noSessionsYet: string;
     visitSessionsPage: string;
@@ -192,6 +197,11 @@ export interface Messages {
     editAgentTitle: string;
     createAgent: string;
     editingVersion: string;
+    confirmUpdateTitle: string;
+    confirmUpdateSubtitle: string;
+    confirmSave: string;
+    backToEdit: string;
+    currentVersionBadge: string;
     searchAgents: string;
     noMatchingAgents: string;
     noAgentsYet: string;
@@ -526,14 +536,6 @@ export interface Messages {
     noMemoryStoresYet: string;
     mountPathHint: string;
     settingsArchiveHint: string;
-  };
-
-  // Runtimes
-  runtimes: {
-    connectRuntime: string;
-    searchRuntimes: string;
-    noMatchingRuntimes: string;
-    noRuntimesYet: string;
   };
 
   // Deployments: list, create form and detail

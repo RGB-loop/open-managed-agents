@@ -48,6 +48,13 @@ export interface ProjectionState {
     callIdsByTurn: Record<string, string[]>;
     nextOutputIndex: Record<string, number>;
     activeTurns: number;
+    activeRequestsByLane: Record<string, string[]>;
+    requestLanes: Record<string, string>;
+    itemRequests: Record<string, string>;
+    previewItems: Record<string, true>;
+    reconciledItems: Record<string, true>;
+    turnCreatedAtMs: Record<string, number>;
+    subagentOpenedAtMs: Record<string, number>;
   };
   /** Replay-only indexes over common events; native event history remains authoritative. */
   workItems: Record<string, WorkItemSnapshot>;
@@ -67,6 +74,12 @@ const own = <T>(value: Record<string, T>, key: string): T | undefined => Object.
 function put<T>(value: Record<string, T>, key: string, item: T): void { Object.defineProperty(value, key, { value: item, enumerable: true, writable: true, configurable: true }); }
 const isTerminal = (turn: Turn): boolean => ['completed', 'failed', 'cancelled'].includes(turn.status);
 const terminalStatus = (turn: Turn): 'completed' | 'incomplete' => turn.status === 'cancelled' || turn.status === 'failed' ? 'incomplete' : 'completed';
+function eventTimeMs(event: ManagedProjectionEvent, context: ProjectionContext): number {
+  const raw = field(event, 'processedAt', 'processed_at');
+  if (typeof raw === 'string') { const time = Date.parse(raw); if (Number.isFinite(time)) return time; }
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw > 1e11 ? raw : raw * 1000;
+  return context.observedAt * 1000;
+}
 function eventTime(event: ManagedProjectionEvent, context: ProjectionContext): number {
   const raw = field(event, 'processedAt', 'processed_at');
   if (typeof raw === 'string') { const time = Date.parse(raw); if (Number.isFinite(time)) return Math.floor(time / 1000); }
@@ -84,7 +97,7 @@ const turnId = (state: ProjectionState, lane: string, source: string): string =>
 const clone = <T>(value: T): T => structuredClone(value);
 
 export function createProjectionState(input: { sessionId: string; agentId: string; createdAt: number }): ProjectionState {
-  return { version: 1, ...input, status: 'idle', error: null, requiredActions: [], usage: null, turns: {}, turnOrder: [], items: {}, itemOrder: [], itemLanes: {}, outputIndices: {}, completedItems: {}, subagents: {}, subagentOrder: [], lanes: { root: { currentTurnId: null, ambiguous: false } }, calls: {}, inputTurns: {}, eventLog: [], seenEventIds: {}, indexes: { executionTurns: {}, itemIdsByTurn: {}, callIdsByTurn: {}, nextOutputIndex: {}, activeTurns: 0 }, workItems: {}, workItemLanes: {}, parentToolLanes: {}, unresolved: [] };
+  return { version: 1, ...input, status: 'idle', error: null, requiredActions: [], usage: null, turns: {}, turnOrder: [], items: {}, itemOrder: [], itemLanes: {}, outputIndices: {}, completedItems: {}, subagents: {}, subagentOrder: [], lanes: { root: { currentTurnId: null, ambiguous: false } }, calls: {}, inputTurns: {}, eventLog: [], seenEventIds: {}, indexes: { executionTurns: {}, itemIdsByTurn: {}, callIdsByTurn: {}, nextOutputIndex: {}, activeTurns: 0, activeRequestsByLane: {}, requestLanes: {}, itemRequests: {}, previewItems: {}, reconciledItems: {}, turnCreatedAtMs: {}, subagentOpenedAtMs: {} }, workItems: {}, workItemLanes: {}, parentToolLanes: {}, unresolved: [] };
 }
 const assignmentKey = (lane: string, executionId: string): string => JSON.stringify([lane, executionId]);
 function indexExecutionTurn(state: ProjectionState, executionId: string | undefined, turn: Turn): void {
@@ -181,12 +194,12 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
     const current = lane(name).currentTurnId;
     return current ? own(state.turns, current) : undefined;
   }
-  function startTurn(name: string, source: string, at: number, independent = false): Turn {
+  function startTurn(name: string, source: string, at: number, independent = false, atMs: number = at * 1000): Turn {
     const current = independent ? (execution ? assignedExecutionTurn(state, name, execution) : undefined) : locateTurn(name);
     if (current && !isTerminal(current)) return current;
     const id = turnId(state, name, source);
     const next: Turn = { id, agent_id: name === 'root' ? state.agentId : name, object: 'agent.session.turn', session_id: state.sessionId, subagent_id: name === 'root' ? null : name, created_at: at, started_at: null, completed_at: null, status: 'queued', error: null, usage: null };
-    put(state.turns, id, next); state.turnOrder.push(id); state.indexes.activeTurns++; indexExecutionTurn(state, execution, next); lane(name).currentTurnId = id; lane(name).ambiguous = false;
+    put(state.turns, id, next); state.turnOrder.push(id); state.indexes.activeTurns++; put(state.indexes.turnCreatedAtMs ??= {}, id, atMs); indexExecutionTurn(state, execution, next); lane(name).currentTurnId = id; lane(name).ambiguous = false;
     emitTurn(next, source, 'created'); return next;
   }
   function itemIndex(item: AgentSessionItem, name: string): number | null {
@@ -226,10 +239,44 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
       emit({ type: 'agent.session.turn.item.done', event_id: eventId(source, `item.${encodeURIComponent(item.id)}.done`), session_id: state.sessionId, turn_id: item.turn_id, output_index: outputIndex, item });
     }
   }
+  function closeOpenPreviews(targetLane: string, source: string, targetRequestId?: string): void {
+    const previewItems = state.indexes.previewItems ?? {};
+    const itemRequests = state.indexes.itemRequests ?? {};
+    const reconciledItems = state.indexes.reconciledItems ?? {};
+    for (const itemId of Object.keys(previewItems)) {
+      if (own(state.completedItems, itemId) || own(reconciledItems, itemId)) {
+        delete previewItems[itemId];
+        delete itemRequests[itemId];
+        continue;
+      }
+      const itemLane = own(state.itemLanes, itemId);
+      const itemRequest = own(itemRequests, itemId);
+      const matches = targetRequestId !== undefined
+        ? (itemRequest !== undefined ? itemRequest === targetRequestId : itemLane === targetLane)
+        : itemLane === targetLane;
+      if (!matches) continue;
+      delete previewItems[itemId];
+      delete itemRequests[itemId];
+      const item = own(state.items, itemId);
+      if (!item || !('status' in item) || item.status !== 'in_progress') continue;
+      const updated = { ...item, status: 'incomplete' } as AgentSessionItem;
+      saveItem(updated, itemLane ?? targetLane, source, true);
+    }
+  }
+  function clearLaneRequests(targetLane: string): void {
+    const activeByLane = state.indexes.activeRequestsByLane ?? {};
+    const requestLanes = state.indexes.requestLanes ?? {};
+    const active = own(activeByLane, targetLane);
+    if (!active) return;
+    for (const reqId of active) delete requestLanes[reqId];
+    delete activeByLane[targetLane];
+  }
   function finish(turn: Turn, status: 'completed' | 'failed' | 'cancelled', at: number, source: string, error: SessionTurnError | null = null): void {
     if (isTerminal(turn)) return;
     turn.status = status; turn.completed_at = at; turn.error = error;
     state.indexes.activeTurns--;
+    const turnLane = turn.subagent_id ?? 'root';
+    clearLaneRequests(turnLane);
     for (const id of own(state.indexes.callIdsByTurn, turn.id) ?? []) {
       const call = state.calls[id];
       if (call.turnId !== turn.id || !call.pending) continue;
@@ -238,6 +285,8 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
       if (item && 'status' in item) { item.status = status === 'completed' ? 'completed' : 'incomplete'; saveItem(item, call.laneId, `${source}:${id}`, true); }
     }
     for (const id of own(state.indexes.itemIdsByTurn, turn.id) ?? []) {
+      delete state.indexes.previewItems?.[id];
+      delete state.indexes.itemRequests?.[id];
       const item = state.items[id];
       if (item.turn_id !== turn.id || !('status' in item) || item.status !== 'in_progress') continue;
       const updated = { ...item, status: status === 'completed' ? 'completed' : 'incomplete' } as AgentSessionItem;
@@ -247,12 +296,12 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
     emitTurn(turn, source, status);
   }
   function unresolved(event: ManagedProjectionEvent, id: string, reason: string): void { state.unresolved.push({ eventId: id, type: event.type, reason }); }
-  function openChild(name: string, parent: string, source: string, at: number, title: string | null, instructions: unknown): Subagent {
+  function openChild(name: string, parent: string, source: string, at: number, title: string | null, instructions: unknown, atMs: number = at * 1000): Subagent {
     const existing = own(state.subagents, name);
     if (existing) return existing;
     const parentLane = normalizeLane(parent, context);
     const child: Subagent = { id: name, object: 'agent.session.subagent', session_id: state.sessionId, parent_agent_id: parentLane === 'root' ? state.agentId : own(state.workItemLanes, parentLane) ?? parentLane, opened_at: at, closed_at: null, status: 'active', name: title, instructions: instructions === undefined ? null : texts(instructions) };
-    put(state.subagents, name, child); state.subagentOrder.push(name); lane(name);
+    put(state.subagents, name, child); state.subagentOrder.push(name); lane(name); put(state.indexes.subagentOpenedAtMs ??= {}, name, atMs);
     emit({ type: 'agent.session.subagent.created', event_id: eventId(source, 'subagent.created'), subagent: child });
     return child;
   }
@@ -307,6 +356,7 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
     if (!inPlace && state === previous) state = clone(previous);
     put(state.seenEventIds, seenKey, true);
     state.eventLog.push({ event: clone(event), executionId: admittedExecution, consumedByExecutionId: consumer });
+    const atMs = eventTimeMs(event, context);
     const at = eventTime(event, context);
     const beforeStatus = state.status;
     const beforeActions = JSON.stringify(state.requiredActions);
@@ -328,8 +378,10 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
         if (parentTool) put(state.parentToolLanes, parentTool, childLane);
         if ((event.type === 'work_item.started' || event.type === 'work_item.classified') && work.status === 'running') {
           const parent = parentTool ? own(state.calls, parentTool)?.laneId ?? name : name;
-          openChild(childLane, parent, id, work.started_at ? Math.floor(Date.parse(work.started_at) / 1000) : at, work.title ?? null, undefined);
-          const turn = startTurn(childLane, id, at);
+          const workStartedMs = work.started_at ? Date.parse(work.started_at) : NaN;
+          const childOpenedMs = Number.isFinite(workStartedMs) ? workStartedMs : atMs;
+          openChild(childLane, parent, id, Number.isFinite(workStartedMs) ? Math.floor(workStartedMs / 1000) : at, work.title ?? null, undefined, childOpenedMs);
+          const turn = startTurn(childLane, id, at, false, atMs);
           if (turn.status !== 'in_progress') { turn.status = 'in_progress'; turn.started_at ??= at; emitTurn(turn, id, 'in_progress'); }
         } else {
           const turn = locateTurn(childLane);
@@ -347,7 +399,7 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
       const continuationTurns = continuationCalls.map(callId => typeof callId === 'string' ? own(state.calls, callId)?.turnId : undefined);
       const continuation = continuationTurns.length && continuationTurns.every(turnId => turnId === continuationTurns[0]) ? own(state.turns, continuationTurns[0] ?? '') : undefined;
       if (continuation && !isTerminal(continuation)) indexExecutionTurn(state, execution, continuation);
-      const turn = startTurn(name, id, at, consumer !== undefined); put(state.inputTurns, id, turn.id);
+      const turn = startTurn(name, id, at, consumer !== undefined, atMs); put(state.inputTurns, id, turn.id);
       saveItem({ id, type: 'message', turn_id: turn.id, role: 'user', content: inputContent(event.content), phase: null, status: 'completed' }, name, id, false);
     } else if (event.type === 'user.custom_tool_result' || event.type === 'user.tool_result' || event.type === 'agent.tool_result' || event.type === 'agent.mcp_tool_result') {
       const callId = str(field(event, 'customToolUseId', 'custom_tool_use_id')) ?? str(field(event, 'toolUseId', 'tool_use_id')) ?? str(field(event, 'mcpToolUseId', 'mcp_tool_use_id'));
@@ -373,18 +425,18 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
       // has no running marker (e.g. outcome/budget continuation). Late delivery
       // from the original execution stays visible there as incomplete; it never
       // reopens the terminal turn or changes artifact completion provenance.
-      if (output && turn && isTerminal(turn) && execution && !assignedExecutionTurn(state, name, execution)) turn = startTurn(name, id, at, true);
+      if (output && turn && isTerminal(turn) && execution && !assignedExecutionTurn(state, name, execution)) turn = startTurn(name, id, at, true, atMs);
       if (event.type === 'session.thread_created') {
         if (name === 'root') { unresolved(event, id, 'Thread creation is missing its child identity'); continue; }
         const parent = str(field(event, 'parentThreadId', 'parent_thread_id')) ?? context.laneId ?? 'root';
-        openChild(name, parent, id, at, str(field(event, 'agentName', 'agent_name')), event.content);
+        openChild(name, parent, id, at, str(field(event, 'agentName', 'agent_name')), event.content, atMs);
         if (parentTool) put(state.parentToolLanes, parentTool, name);
       } else if (event.type === 'agent.thread_message_sent' || event.type === 'agent.thread_message_received') {
         const sent = event.type === 'agent.thread_message_sent';
         const peer = str(sent ? field(event, 'toSessionThreadId', 'to_session_thread_id') : field(event, 'fromSessionThreadId', 'from_session_thread_id'));
         if (!peer) { unresolved(event, id, 'Inter-agent message is missing its peer identity'); continue; }
         if (!sent && name === 'root' && turn && isTerminal(turn)) continue;
-        if (!sent && (!turn || isTerminal(turn))) turn = startTurn(name, id, at);
+        if (!sent && (!turn || isTerminal(turn))) turn = startTurn(name, id, at, false, atMs);
         if (!turn) { unresolved(event, id, 'Inter-agent message has no observed sender turn'); continue; }
         const selfId = name === 'root' ? state.agentId : name;
         const peerLane = normalizeLane(peer, context);
@@ -399,19 +451,60 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
         const child = own(state.subagents, name);
         const resuming = child?.status === 'closed';
         if (resuming) { child.status = 'active'; child.closed_at = null; emit({ type: 'agent.session.subagent.active', event_id: eventId(id, 'subagent.active'), subagent: child }); }
-        if ((!turn || isTerminal(turn) && !(name === 'root' && execution && assignedExecutionTurn(state, name, execution))) && (child || execution) && !resuming) turn = startTurn(name, id, at);
+        if ((!turn || isTerminal(turn) && !(name === 'root' && execution && assignedExecutionTurn(state, name, execution))) && (child || execution) && !resuming) turn = startTurn(name, id, at, false, atMs);
         if (resuming && (!turn || isTerminal(turn))) continue;
         if (!turn) { unresolved(event, id, 'Running event has no observed input or subagent opening'); continue; }
         if (!isTerminal(turn)) { turn.status = 'in_progress'; turn.started_at ??= at; lane(name).ambiguous = false; emitTurn(turn, id, 'in_progress'); }
       } else if (event.type === 'user.interrupt') {
         if (turn && !isTerminal(turn)) finish(turn, 'cancelled', at, id);
+      } else if (event.type === 'span.model_request_start') {
+        const list = own(state.indexes.activeRequestsByLane, name) ?? [];
+        if (!list.includes(id)) list.push(id);
+        put(state.indexes.activeRequestsByLane, name, list);
+        put(state.indexes.requestLanes, id, name);
+      } else if (event.type === 'span.model_request_end') {
+        const explicitRequestId = str(field(event, 'modelRequestStartId', 'model_request_start_id'));
+        const explicitLane = str(field(event, 'sessionThreadId', 'session_thread_id')) ?? context.laneId;
+        const endLane = explicitLane != null
+          ? normalizeLane(explicitLane, context)
+          : (explicitRequestId ? own(state.indexes.requestLanes, explicitRequestId) : undefined) ?? name;
+        const active = own(state.indexes.activeRequestsByLane, endLane);
+        let targetRequestId = explicitRequestId ?? undefined;
+        if (explicitRequestId !== null) {
+          if (active) {
+            const idx = active.indexOf(explicitRequestId);
+            if (idx >= 0) active.splice(idx, 1);
+            if (active.length === 0) delete state.indexes.activeRequestsByLane[endLane];
+          }
+          delete state.indexes.requestLanes[explicitRequestId];
+        } else if (active && active.length > 0) {
+          targetRequestId = active.shift();
+          if (active.length === 0) delete state.indexes.activeRequestsByLane[endLane];
+          if (targetRequestId) delete state.indexes.requestLanes[targetRequestId];
+        }
+        closeOpenPreviews(endLane, id, targetRequestId);
       } else if (event.type === 'session.error') {
         const error = record(event.error);
         const retry = field(error, 'retryStatus', 'retry_status');
         const retryType = typeof retry === 'string' ? retry : record(retry).type;
-        if (turn && !isTerminal(turn) && (retryType === 'terminal' || retryType === 'exhausted')) finish(turn, 'failed', at, id, { code: error.type === 'billing_error' ? 'usage_limit_exceeded' : error.type === 'model_rate_limited_error' ? 'rate_limit_exceeded' : 'server_error', message: str(error.message) ?? 'Session execution failed' });
+        if (turn && !isTerminal(turn) && (retryType === 'terminal' || retryType === 'exhausted')) {
+          const errorCode: SessionTurnError['code'] =
+            error.type === 'billing_error' ? 'usage_limit_exceeded'
+            : error.type === 'model_rate_limited_error' ? 'rate_limit_exceeded'
+            : error.type === 'model_overloaded_error' ? 'server_overloaded'
+            : 'server_error';
+          finish(turn, 'failed', at, id, { code: errorCode, message: str(error.message) ?? 'Session execution failed' });
+        } else {
+          clearLaneRequests(name);
+          closeOpenPreviews(name, id);
+        }
       } else if (event.type === 'session.status_rescheduled' || event.type === 'session.thread_status_rescheduled') {
+        clearLaneRequests(name);
+        closeOpenPreviews(name, id);
         if (turn && !isTerminal(turn)) { turn.status = 'queued'; lane(name).ambiguous = true; }
+      } else if (event.type === 'session.status_terminated') {
+        clearLaneRequests(name);
+        closeOpenPreviews(name, id);
       } else if (event.type === 'session.status_idle' || event.type === 'session.thread_status_idle') {
         const child = own(state.subagents, name);
         if (event.type === 'session.thread_status_idle' && child?.status === 'closed' && event.interrupted !== true) {
@@ -430,6 +523,9 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
         const content = texts(event.content);
         const itemId = canonical ? str(data.message_id) ?? id : id;
         const previousItem = own(state.items, itemId);
+        put(state.indexes.reconciledItems, itemId, true);
+        delete state.indexes.previewItems[itemId];
+        delete state.indexes.itemRequests[itemId];
         const item: AgentSessionItem = { id: itemId, type: 'message', turn_id: turn.id, role: 'assistant', content, phase: event.phase === 'commentary' ? 'commentary' : event.phase === 'final_answer' || event.phase === 'finalAnswer' ? 'final_answer' : null, status: isTerminal(turn) ? 'incomplete' : previousItem?.type === 'message' ? previousItem.status : 'in_progress' };
         saveItem(item, name, id, isTerminal(turn));
       } else if (event.type === 'agent.custom_tool_use' || event.type === 'agent.tool_use' || event.type === 'agent.mcp_tool_use') {
@@ -447,35 +543,84 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
         }
       } else if (event.type === 'agent.thinking') {
         if (!turn) { unresolved(event, id, 'Thinking item has no observed turn association'); continue; }
-        const existing = own(state.items, id);
-        const summary = existing?.type === 'reasoning' ? existing.summary : texts(event.content).map(part => ({ type: 'summary_text' as const, text: part.text }));
-        saveItem({ id, type: 'reasoning', turn_id: turn.id, status: isTerminal(turn) ? 'incomplete' : existing?.type === 'reasoning' ? existing.status : 'in_progress', summary }, name, id, isTerminal(turn));
+        const itemId = canonical ? str(data.thinking_id) ?? id : id;
+        const existing = own(state.items, itemId);
+        const canonicalSummary = texts(event.content).map(part => ({ type: 'summary_text' as const, text: part.text }));
+        const summary = canonicalSummary.length > 0 ? canonicalSummary : existing?.type === 'reasoning' ? existing.summary : [];
+        put(state.indexes.reconciledItems, itemId, true);
+        delete state.indexes.previewItems[itemId];
+        delete state.indexes.itemRequests[itemId];
+        saveItem({ id: itemId, type: 'reasoning', turn_id: turn.id, status: isTerminal(turn) ? 'incomplete' : existing?.type === 'reasoning' ? existing.status : 'in_progress', summary }, name, id, isTerminal(turn));
       } else if (event.type === 'event_start' || event.type === 'event_delta' || /^agent\.(message|thinking)(_stream_start|_chunk|_stream_end)$/.test(event.type)) {
         if (!turn) { unresolved(event, id, 'Stream update has no observed turn association'); continue; }
         const nested = record(event.event);
         const itemId = streamIdentity ?? str(field(event, 'eventId', 'event_id')) ?? str(nested.id);
         if (!itemId) { unresolved(event, id, 'Stream update has no item identity'); continue; }
-        const existing = own(state.items, itemId);
-        const thinking = event.type.includes('thinking') || nested.type === 'agent.thinking' || existing?.type === 'reasoning';
-        const delta = typeof event.delta === 'string' ? event.delta : str(record(record(event.delta).content).text);
         const ending = event.type.endsWith('_stream_end');
-        const aborted = event.status === 'aborted' || event.status === 'interrupted' || event.aborted === true;
+        if (own(state.completedItems, itemId) || isTerminal(turn)) continue;
+        if (!ending && own(state.indexes.reconciledItems, itemId)) continue;
+        const existing = own(state.items, itemId);
+        if ((event.type === 'event_start' || event.type.endsWith('_stream_start')) && existing) continue;
+        const thinking = event.type.includes('thinking') || nested.type === 'agent.thinking' || existing?.type === 'reasoning';
+        const deltaObj = record(event.delta);
+        const delta = typeof event.delta === 'string'
+          ? event.delta
+          : deltaObj.type === undefined || deltaObj.type === 'content_delta'
+            ? str(record(deltaObj.content).text)
+            : null;
+        const rawPartIndex = typeof deltaObj.index === 'number'
+          ? deltaObj.index
+          : typeof event.index === 'number'
+            ? event.index
+            : 0;
+        const partIndex = Number.isInteger(rawPartIndex) && rawPartIndex >= 0 ? rawPartIndex : 0;
+        const aborted = event.status === 'aborted' || event.status === 'interrupted' || event.status === 'error' || event.status === 'failed' || event.aborted === true;
+        if (!ending && !own(state.indexes.reconciledItems, itemId)) {
+          put(state.indexes.previewItems, itemId, true);
+          if (!own(state.indexes.itemRequests, itemId)) {
+            const reqId = str(field(event, 'modelRequestStartId', 'model_request_start_id'))
+              ?? str(field(nested, 'modelRequestStartId', 'model_request_start_id'))
+              ?? own(state.indexes.activeRequestsByLane, name)?.at(-1);
+            if (reqId) put(state.indexes.itemRequests, itemId, reqId);
+          }
+        }
+        if (ending) {
+          delete state.indexes.previewItems[itemId];
+          delete state.indexes.itemRequests[itemId];
+        }
         if (thinking) {
           const summary = existing?.type === 'reasoning' ? clone(existing.summary) : [];
-          if (delta !== null) { if (summary.length === 0) summary.push({ type: 'summary_text', text: '' }); summary[0].text += delta; }
-          const item: AgentSessionItem = { id: itemId, type: 'reasoning', turn_id: turn.id, status: isTerminal(turn) || aborted ? 'incomplete' : ending ? terminalStatus(turn) : 'in_progress', summary };
+          const addedIndices: number[] = [];
+          if (delta !== null) {
+            for (let idx = summary.length; idx <= partIndex; idx++) {
+              summary.push({ type: 'summary_text', text: '' });
+              addedIndices.push(idx);
+            }
+            summary[partIndex]!.text += delta;
+          }
+          const item: AgentSessionItem = { id: itemId, type: 'reasoning', turn_id: turn.id, status: aborted ? 'incomplete' : ending ? terminalStatus(turn) : 'in_progress', summary };
           saveItem(item, name, id, ending);
-          if (delta !== null) emit({ type: 'agent.session.turn.reasoning_summary_text.delta', event_id: eventId(id, 'reasoning.delta'), session_id: state.sessionId, turn_id: turn.id, item_id: itemId, output_index: state.outputIndices[itemId], summary_index: 0, delta });
+          for (const idx of addedIndices) {
+            emit({ type: 'agent.session.turn.reasoning_summary_part.added', event_id: eventId(id, `reasoning.part.${idx}.added`), session_id: state.sessionId, turn_id: turn.id, item_id: itemId, output_index: state.outputIndices[itemId], summary_index: idx, part: { type: 'summary_text', text: '' } });
+          }
+          if (delta !== null) emit({ type: 'agent.session.turn.reasoning_summary_text.delta', event_id: eventId(id, 'reasoning.delta'), session_id: state.sessionId, turn_id: turn.id, item_id: itemId, output_index: state.outputIndices[itemId], summary_index: partIndex, delta });
         } else {
           const content = existing?.type === 'message' ? clone(existing.content) : [];
+          const addedIndices: number[] = [];
           if (delta !== null) {
-            const part = content[0];
+            for (let idx = content.length; idx <= partIndex; idx++) {
+              content.push({ type: 'output_text', text: '' });
+              addedIndices.push(idx);
+            }
+            const part = content[partIndex];
             if (part?.type === 'output_text') part.text += delta;
-            else content.push({ type: 'output_text', text: delta });
           }
-          const item: AgentSessionItem = { id: itemId, type: 'message', turn_id: turn.id, role: 'assistant', content, phase: existing?.type === 'message' ? existing.phase : null, status: isTerminal(turn) || aborted ? 'incomplete' : ending ? terminalStatus(turn) : 'in_progress' };
+          const item: AgentSessionItem = { id: itemId, type: 'message', turn_id: turn.id, role: 'assistant', content, phase: existing?.type === 'message' ? existing.phase : null, status: aborted ? 'incomplete' : ending ? terminalStatus(turn) : 'in_progress' };
           saveItem(item, name, id, ending);
-          if (delta !== null) emit({ type: 'agent.session.turn.output_text.delta', event_id: eventId(id, 'text.delta'), session_id: state.sessionId, turn_id: turn.id, item_id: itemId, output_index: state.outputIndices[itemId], content_index: 0, delta });
+          for (const idx of addedIndices) {
+            emit({ type: 'agent.session.turn.content_part.added', event_id: eventId(id, `content.part.${idx}.added`), session_id: state.sessionId, turn_id: turn.id, item_id: itemId, output_index: state.outputIndices[itemId], content_index: idx, part: { type: 'output_text', text: '' } });
+          }
+          if (delta !== null) emit({ type: 'agent.session.turn.output_text.delta', event_id: eventId(id, 'text.delta'), session_id: state.sessionId, turn_id: turn.id, item_id: itemId, output_index: state.outputIndices[itemId], content_index: partIndex, delta });
         }
       }
     }

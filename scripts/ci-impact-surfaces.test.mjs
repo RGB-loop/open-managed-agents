@@ -23,6 +23,13 @@ test("classifyPath labels core surfaces", () => {
   assert.equal(classifyPath(".github/workflows/release.yml"), "meta");
   assert.equal(classifyPath("scripts/ci-impact-surfaces.mjs"), "shared");
   assert.equal(classifyPath("scripts/setup-cf.sh"), "cf");
+  assert.equal(classifyPath("spec/invariants.md"), "shared");
+  assert.equal(classifyPath("spec/ledger.ilvm"), "shared");
+  assert.equal(classifyPath("spec/architecture.md"), "shared");
+  assert.equal(classifyPath("spec/protocols/session-turn.ilvm"), "shared");
+  assert.equal(classifyPath("packages/session-fsm/src/index.ts"), "shared");
+  assert.equal(classifyPath("scripts/check-fvdd-boundaries.mjs"), "shared");
+  assert.equal(classifyPath("scripts/check-ilvm.mjs"), "shared");
 });
 
 test("docs-only does not run cf or node", () => {
@@ -88,4 +95,18 @@ test("docs + lockfile does not invent cf/node", () => {
   assert.equal(r.run.docs, true);
   assert.equal(r.run.cf, false);
   assert.equal(r.run.node, false);
+});
+
+test("spec/invariants.md, spec/ledger.ilvm, spec/protocols, and scripts/check-ilvm.mjs run both cf and node", () => {
+  for (const path of [
+    "spec/invariants.md",
+    "spec/ledger.ilvm",
+    "spec/protocols/session-turn.ilvm",
+    "scripts/check-ilvm.mjs",
+  ]) {
+    const r = summarize([path]);
+    assert.equal(r.metaOnly, false, path);
+    assert.equal(r.run.cf, true, path);
+    assert.equal(r.run.node, true, path);
+  }
 });

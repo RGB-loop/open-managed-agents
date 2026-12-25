@@ -16,6 +16,7 @@ import { attemptSandboxTokens, authenticateSandboxToken } from "../../packages/s
 import { createSqlSandboxTokenStore } from "../../packages/sandbox-gateway-sql/src/index";
 import { gatedSql, sandboxTokenStoreConformance, type SandboxTokenStoreTestHarness } from "../../packages/sandbox-gateway/test/sandbox-token-store-conformance";
 import { sandboxTokenRaceConformance } from "../../packages/sandbox-gateway/test/sandbox-token-race-conformance";
+import { buildWorkTokenSessionDocument, workTokenSqlConformance } from "../../packages/environment-work-store-sql/test/work-token-conformance";
 import { createSandboxPorts } from "../../packages/sandbox-port-kit/src/create-sandbox-ports";
 import { createE2BV2Adapter } from "../../packages/sandbox-adapter-e2b/src/v2";
 import { E2BSandboxExecutor } from "../../packages/sandbox-adapter-e2b/src/e2b";
@@ -62,13 +63,51 @@ const d1TokenHarness: SandboxTokenStoreTestHarness = {
 };
 sandboxTokenStoreConformance("sandbox-gateway-sql (CF tenant D1, workerd)", d1TokenHarness);
 sandboxTokenRaceConformance("sandbox-gateway-sql (CF tenant D1, workerd)", d1TokenHarness);
+workTokenSqlConformance("environment-work-store-sql (CF tenant D1, workerd)", {
+  async withSql(fixtureId, run) {
+    const sql = sqlClientFromD1(env.MAIN_DB);
+    const workspaceId = `ws_wt_${fixtureId}_${runId}`.replace(/[^A-Za-z0-9_]/gu, "_").slice(0, 100);
+    return run({
+      sql,
+      workspaceId,
+      async seedSession(input) {
+        const doc = buildWorkTokenSessionDocument(input);
+        await seedSandboxGatewaySessionRows(sql, workspaceId, {
+          id: input.sessionId,
+          environmentId: input.environmentId,
+          vaultIds: [],
+          agent: { id: "agent_01", version: 1 },
+          archivedAt: input.archivedAt === undefined || input.archivedAt === null
+            ? null
+            : new Date(input.archivedAt).toISOString(),
+          document: doc,
+        });
+        await sql
+          .prepare("UPDATE managed_sessions SET document = ?, archived_at = ? WHERE workspace_id = ? AND id = ?")
+          .bind(JSON.stringify(doc), input.archivedAt ?? null, workspaceId, input.sessionId)
+          .run();
+      },
+      async updateSessionDocument(input) {
+        const doc = buildWorkTokenSessionDocument(input);
+        await sql
+          .prepare("UPDATE managed_sessions SET document = ?, archived_at = ? WHERE workspace_id = ? AND id = ?")
+          .bind(JSON.stringify(doc), input.archivedAt ?? null, workspaceId, input.sessionId)
+          .run();
+      },
+    });
+  },
+});
 
-async function claimedSession(name: string) {
+async function claimedSession(name: string, skills: Array<{ skillId: string; version: string }> = []) {
   const sql = sqlClientFromD1(env.MAIN_DB);
   const workspaceId = `ws_${name}_${runId}`;
   const sessionId = `${workspaceId}_session`;
   const environmentId = `env_${sessionId}`;
-  await seedSandboxGatewaySessionRows(sql, workspaceId, { id: sessionId, environmentId, vaultIds: [], agent: { id: "agent_01", version: 3 }, archivedAt: null });
+  const agent = { id: "agent_01", version: 3 };
+  await seedSandboxGatewaySessionRows(sql, workspaceId, {
+    id: sessionId, environmentId, vaultIds: [], agent, archivedAt: null,
+    document: { agent: { ...agent, name: "agent", skills } },
+  });
   const executions = new SqlSessionExecutionStore(sql);
   const now = new Date().toISOString();
   await executions.admit({ execution: { id: `exe_${name}_${runId}`, workspaceId, sessionId, admittedAt: now, events: [{ id: `evt_${name}_${runId}`, type: "user.message", content: [], processedAt: now }] } });
@@ -90,6 +129,132 @@ describe("Cloudflare sandbox token store", () => {
     expect((await authenticateSandboxToken(store, { sessionId: s.sessionId, token: egressToken, channel: "egress" })).type).toBe("accepted");
     expect((await authenticateSandboxToken(store, { sessionId: s.sessionId, token: egressToken, channel: "api" })).type).toBe("rejected");
   });
+});
+
+it("serves the allowlisted skill through the outer Worker and an execution egress token", async () => {
+  const skillId = "skill_worker";
+  const { sessionId, workspaceId, fence } = await claimedSession("skill_storage", [{ skillId, version: "1" }]);
+  const { issueSandboxToken } = await import("../../packages/sandbox-gateway/src/index");
+  const token = await issueSandboxToken(cfSandboxTokenStore(env), fence, { scope: "egress" });
+  const createdAt = new Date().toISOString();
+  await env.CONFIG_KV.put(`t:${workspaceId}:skillver:${skillId}:1`, JSON.stringify({
+    version: "1", created_at: createdAt, files: [{ filename: "docs/guide.txt", size_bytes: 6 }],
+  }));
+  await env.FILES_BUCKET.put(`t/${workspaceId}/skills/${skillId}/1/docs/guide.txt`, "abcdef");
+  const base = `http://localhost/v1/oma/storage/sessions/${sessionId}/objects/skills/${skillId}`;
+  const fetch = (path: string, method = "GET", range?: string) => exports.default.fetch(new Request(base + path, {
+    method, headers: { Authorization: `Bearer ${token}`, ...(range ? { Range: range } : {}) },
+  }));
+  const list = await fetch("/1?prefix=docs");
+  expect(list.status).toBe(200);
+  expect((await list.json()).entries).toMatchObject([{ path: "guide.txt", size: 6 }]);
+  expect((await fetch("/1/docs/guide.txt", "HEAD")).headers.get("x-oma-size")).toBe("6");
+  const read = await fetch("/1/docs/guide.txt", "GET", "bytes=2-3");
+  expect(read.status).toBe(206);
+  expect(read.headers.get("content-range")).toBe("bytes 2-3/6");
+  expect(await read.text()).toBe("cd");
+  expect((await fetch("/2/docs/guide.txt")).status).toBe(403);
+  expect((await fetch("/1/docs/guide.txt", "DELETE")).status).toBe(403);
+});
+
+it("memory storage File API: enforces read_only, shares edits across two sessions, and returns 401 after attempt ends", async () => {
+  const sql = sqlClientFromD1(env.MAIN_DB);
+  const workspaceId = `ws_mem_gw_${runId}`;
+  const storeRw = `ms_rw_${runId}`;
+  const storeRo = `ms_ro_${runId}`;
+  const executions = new SqlSessionExecutionStore(sql);
+  const { issueSandboxToken } = await import("../../packages/sandbox-gateway/src/index");
+  const store = cfSandboxTokenStore(env);
+
+  const claimInWorkspace = async (
+    suffix: string,
+    resources: Array<{ type: "memory_store"; memoryStoreId: string; access: "read_only" | "read_write" }>,
+    scope: "egress" | "all" = "egress",
+  ) => {
+    const sessionId = `${workspaceId}_${suffix}`;
+    const environmentId = `env_${sessionId}`;
+    const agent = { id: "agent_01", version: 3 };
+    await seedSandboxGatewaySessionRows(sql, workspaceId, {
+      id: sessionId, environmentId, vaultIds: [], agent, archivedAt: null,
+      document: { agent: { ...agent, name: "agent", skills: [] }, resources },
+    });
+    const now = new Date().toISOString();
+    await executions.admit({
+      execution: {
+        id: `exe_${suffix}_${runId}`,
+        workspaceId,
+        sessionId,
+        admittedAt: now,
+        events: [{ id: `evt_${suffix}_${runId}`, type: "user.message", content: [], processedAt: now }],
+      },
+    });
+    const claimed = await executions.claim({
+      workspaceId,
+      sessionId,
+      ownerId: `owner_${suffix}`,
+      attemptId: `attempt_${suffix}`,
+      claimedAt: now,
+      leaseTtlMs: 60_000,
+    });
+    if (claimed.type !== "claimed") throw new Error("expected a claim");
+    const token = await issueSandboxToken(store, claimed.fence, { scope });
+    return { sessionId, fence: claimed.fence, token };
+  };
+
+  const sessionA = await claimInWorkspace("a", [
+    { type: "memory_store", memoryStoreId: storeRw, access: "read_write" },
+    { type: "memory_store", memoryStoreId: storeRo, access: "read_only" },
+  ], "egress");
+  const sessionB = await claimInWorkspace("b", [
+    { type: "memory_store", memoryStoreId: storeRw, access: "read_write" },
+  ], "egress");
+
+  await env.MEMORY_BUCKET.put(`${storeRo}/seed.md`, "read-only seed");
+
+  const callStorage = (sessionId: string, token: string, path: string, init: RequestInit = {}) =>
+    exports.default.fetch(new Request(`http://localhost/v1/oma/storage/sessions/${sessionId}/objects/${path}`, {
+      ...init,
+      headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
+    }));
+
+  // Session A writes to shared read_write store; Session B observes it and writes back; Session A observes B's edit.
+  const putA = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`, { method: "PUT", body: "written by session A" });
+  expect(putA.status).toBe(204);
+  const bReads = await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRw}/shared.md`);
+  expect(bReads.status).toBe(200);
+  expect(await bReads.text()).toBe("written by session A");
+  const putB = await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRw}/shared.md`, { method: "PUT", body: "updated by session B" });
+  expect(putB.status).toBe(204);
+  const aReads = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`);
+  expect(aReads.status).toBe(200);
+  expect(await aReads.text()).toBe("updated by session B");
+
+  // Server-side read_only enforcement: reads succeed, mutations are rejected with 403.
+  const roRead = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`);
+  expect(roRead.status).toBe(200);
+  expect(await roRead.text()).toBe("read-only seed");
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "HEAD" })).status).toBe(200);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "PUT", body: "tampered" })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ mod_time: new Date().toISOString() }) })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "DELETE" })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `directories/memory/${storeRo}/nested`, { method: "POST" })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `directories/memory/${storeRo}/nested`, { method: "DELETE" })).status).toBe(403);
+  expect(await (await env.MEMORY_BUCKET.get(`${storeRo}/seed.md`))?.text()).toBe("read-only seed");
+
+  // Session B cannot reach storeRo (not attached to Session B) or Session A's URL.
+  expect((await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRo}/seed.md`)).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionB.token, `memory/${storeRw}/shared.md`)).status).toBe(401);
+
+  // End Session A's execution attempt: subsequent memory writes/deletes/reads with its token are rejected with 401.
+  await executions.settle({ fence: sessionA.fence, settledAt: new Date().toISOString(), outcome: "completed" });
+  const writeAfterEnd = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/after-end.md`, { method: "PUT", body: "must be rejected" });
+  expect(writeAfterEnd.status).toBe(401);
+  expect(await env.MEMORY_BUCKET.head(`${storeRw}/after-end.md`)).toBeNull();
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`, { method: "DELETE" })).status).toBe(401);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`)).status).toBe(401);
+
+  // Session B's still-active attempt token remains valid.
+  expect((await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRw}/still-alive.md`, { method: "PUT", body: "ok" })).status).toBe(204);
 });
 
 // The CF path hands acp-sandbox-loop the card's upstream model id
@@ -302,4 +467,244 @@ it("actual CF HTTP commits Work startup failure and allows only exact stopped re
   expect(await sql.prepare("SELECT status,revision FROM managed_sessions WHERE id = ?").bind(sessionId).first()).toEqual({status:"idle",revision:5});
   const read = await app.fetch(new Request("https://oma.example/v1/sessions/"+sessionId,{headers:{authorization:"Bearer "+token}}),testEnv);
   expect(read.status).toBe(401);
+});
+
+describe("Cloudflare Worker opaque Environment Work handle (#561)", () => {
+  function countWorkTokenQueries(db: D1Database) {
+    let lookups = 0;
+    let fail = false;
+    const proxy = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            const stmt = target.prepare(query);
+            if (!query.includes("work_token_hash = ?")) return stmt;
+            const wrapStmt = (s: D1PreparedStatement): D1PreparedStatement =>
+              new Proxy(s, {
+                get(t, p, r) {
+                  if (p === "bind") return (...args: unknown[]) => wrapStmt(t.bind(...args));
+                  if (p === "all" || p === "first") {
+                    return async (...args: unknown[]) => {
+                      lookups += 1;
+                      if (fail) throw new Error("injected D1 shard failure");
+                      return (t[p] as (...a: unknown[]) => Promise<unknown>)(...args);
+                    };
+                  }
+                  const v = Reflect.get(t, p, r);
+                  return typeof v === "function" ? v.bind(t) : v;
+                },
+              });
+            return wrapStmt(stmt);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return {
+      db: proxy,
+      get lookups() { return lookups; },
+      reset() { lookups = 0; },
+      setFail(v: boolean) { fail = v; },
+    };
+  }
+
+  it("caches hot-path D1 lookups (<=1 D1 read per TTL), reflects live mid-session resource changes, enforces fencing, routes multi-shard D1, and accepts legacy v1 until expiry", async () => {
+    const { default: app } = await import("../../apps/main/src/index");
+    const { cfWorkTokenLookup, resetCfWorkTokenCacheForTest } = await import("../../apps/main/src/lib/cf-work-token-lookup");
+    const { ENVIRONMENT_WORK_TOKEN_LENGTH, environmentWorkTokenSha256Hex } = await import("../../packages/managed-agents-domain/src/environment-work/work-token");
+    const { WebCryptoAesGcm } = await import("../../packages/integrations-adapters-cf/src/index");
+    const { SealedEnvironmentWorkSessionCredentialIssuer } = await import("../../packages/managed-agents-adapters-runtime/src/environment-work-session-token");
+
+    resetCfWorkTokenCacheForTest();
+    const countedDb = countWorkTokenQueries(env.MAIN_DB);
+    const root = "cf-opaque-work-secret-0123456789abcdef";
+    const testEnv = {
+      ...env,
+      MAIN_DB: countedDb.db,
+      AUTH_DB: countedDb.db,
+      PLATFORM_ROOT_SECRET: root,
+    };
+
+    const executionCtx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const call = (
+      path: string,
+      opts: { method?: string; body?: unknown; bearer?: string; formData?: FormData } = {},
+    ) => {
+      const headers: Record<string, string> = {};
+      if (opts.bearer !== undefined) headers.authorization = `Bearer ${opts.bearer}`;
+      else headers["x-api-key"] = "test-key";
+      if (opts.body !== undefined) headers["content-type"] = "application/json";
+      return app.fetch(
+        new Request(`https://oma.example${path}`, {
+          method: opts.method ?? "GET",
+          headers,
+          ...(opts.body !== undefined
+            ? { body: JSON.stringify(opts.body) }
+            : opts.formData !== undefined
+              ? { body: opts.formData }
+              : {}),
+        }),
+        testEnv,
+        executionCtx,
+      );
+    };
+
+    // 1. Create self-hosted env, agent, memory stores, files, session
+    const envObj = await (await call("/v1/environments", {
+      method: "POST",
+      body: { name: `cf-opaque-${runId}`, config: { type: "self_hosted" } },
+    })).json();
+    const ms1 = await (await call("/v1/memory_stores", {
+      method: "POST",
+      body: { name: `ms1-${runId}`, description: "Initial store" },
+    })).json();
+    const msLate = await (await call("/v1/memory_stores", {
+      method: "POST",
+      body: { name: `mslate-${runId}`, description: "Late store" },
+    })).json();
+    const fileFd = new FormData();
+    fileFd.append("file", new File(["cf-late-file"], "late.txt", { type: "text/plain" }));
+    const lateFile = await (await call("/v1/files", { method: "POST", formData: fileFd })).json();
+    const agentObj = await (await call("/v1/agents", {
+      method: "POST",
+      body: { name: `cf-agent-${runId}`, model: "claude-sonnet-4-6" },
+    })).json();
+    const sessionObj = await (await call("/v1/sessions", {
+      method: "POST",
+      body: {
+        agent: { id: agentObj.id, type: "agent", version: agentObj.version },
+        environment_id: envObj.id,
+        resources: [{ type: "memory_store", memory_store_id: ms1.id, access: "read_write" }],
+      },
+    })).json();
+
+    // 2. Poll Work -> constant <=64 char opaque handle, hash-only in D1
+    const pollRes = await call(`/v1/environments/${envObj.id}/work/poll`);
+    expect(pollRes.status).toBe(200);
+    const polled = await pollRes.json();
+    const normalized = polled.secret.replaceAll("-", "+").replaceAll("_", "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const workToken: string = JSON.parse(atob(padded)).sessions_token;
+    expect(workToken).toMatch(/^sk-ant-req-v2_[0-9A-Za-z]{49}$/);
+    expect(workToken.length).toBe(ENVIRONMENT_WORK_TOKEN_LENGTH);
+    expect(workToken.length).toBeLessThanOrEqual(64);
+
+    const tokenHash = await environmentWorkTokenSha256Hex(workToken);
+    const rawRow = await env.MAIN_DB
+      .prepare("SELECT sealed_secret, work_token_hash FROM managed_environment_work WHERE id = ?")
+      .bind(polled.id)
+      .first();
+    expect(rawRow.work_token_hash).toBe(tokenHash);
+    const decrypted = await new WebCryptoAesGcm(root, "managed.environment-work.secret").decrypt(rawRow.sealed_secret);
+    expect(decrypted).not.toContain(workToken);
+
+    // 3. ACK Work, then prove 8 hot-path requests hit D1 exactly ONCE
+    expect((await call(`/v1/sessions/${sessionObj.id}`, { bearer: workToken })).status).toBe(401);
+    expect((await call(`/v1/environments/${envObj.id}/work/${polled.id}/ack`, { method: "POST", bearer: workToken })).status).toBe(200);
+
+    countedDb.reset();
+    for (let i = 0; i < 6; i++) {
+      expect((await call(`/v1/sessions/${sessionObj.id}`, { bearer: workToken })).status).toBe(200);
+    }
+    expect((await call(`/v1/memory_stores/${ms1.id}/memories`, { bearer: workToken })).status).toBe(200);
+    expect([200, 201]).toContain((await call(`/v1/memory_stores/${ms1.id}/memories`, { method: "POST", bearer: workToken, body: { path: "/note.md", content: "ok" } })).status);
+    expect(countedDb.lookups).toBe(1);
+
+    // MCP & inference proxies reject Work token
+    expect((await call(`/v1/oma/mcp-proxy/${sessionObj.id}/linear`, { method: "POST", bearer: workToken, body: {} })).status).toBe(401);
+    expect((await call(`/v1/oma/inference-proxy/${sessionObj.id}/v1/messages`, { method: "POST", bearer: workToken, body: {} })).status).toBe(401);
+
+    // 4. Mid-session file attach works immediately; detach rejects immediately via local invalidation
+    expect((await call(`/v1/files/${lateFile.id}/content`, { bearer: workToken })).status).toBe(401);
+    const attached = await (await call(`/v1/sessions/${sessionObj.id}/resources`, {
+      method: "POST",
+      body: { type: "file", file_id: lateFile.id },
+    })).json();
+    expect((await call(`/v1/files/${lateFile.id}/content`, { bearer: workToken })).status).toBe(200);
+    expect((await call(`/v1/sessions/${sessionObj.id}/resources/${attached.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await call(`/v1/files/${lateFile.id}/content`, { bearer: workToken })).status).toBe(401);
+
+    // 5. Mid-session memory store attach works immediately without re-issuing token
+    const sessionRow = await env.MAIN_DB
+      .prepare("SELECT document FROM managed_sessions WHERE id = ?")
+      .bind(sessionObj.id)
+      .first();
+    const doc = JSON.parse(sessionRow.document);
+    doc.resources.push({ type: "memory_store", memoryStoreId: msLate.id, access: "read_write" });
+    await env.MAIN_DB
+      .prepare("UPDATE managed_sessions SET document = ? WHERE id = ?")
+      .bind(JSON.stringify(doc), sessionObj.id)
+      .run();
+    expect((await call(`/v1/memory_stores/${msLate.id}/memories`, { bearer: workToken })).status).toBe(200);
+
+    // 6. Multi-shard D1 routing & failure semantics (cfWorkTokenLookup)
+    const emptyShard = {
+      prepare: () => ({
+        bind: () => ({
+          all: async () => ({ results: [] }),
+          first: async () => null,
+          run: async () => ({ success: true }),
+        }),
+      }),
+    } as unknown as D1Database;
+    const multiShardLookup = cfWorkTokenLookup({
+      ...env,
+      MAIN_DB: emptyShard,
+      AUTH_DB_0: emptyShard,
+      AUTH_DB_1: env.MAIN_DB,
+    } as unknown as Env);
+    expect(await multiShardLookup(tokenHash)).toMatchObject({
+      workspaceId: "default",
+      sessionId: sessionObj.id,
+      workId: polled.id,
+    });
+    // Duplicate hit across two distinct shard bindings throws (-> 503)
+    const cloneShard = {
+      prepare: (q: string) => env.MAIN_DB.prepare(q),
+    } as unknown as D1Database;
+    const duplicateShardLookup = cfWorkTokenLookup({
+      ...env,
+      MAIN_DB: env.MAIN_DB,
+      AUTH_DB_0: cloneShard,
+    } as unknown as Env);
+    await expect(duplicateShardLookup(tokenHash)).rejects.toThrow(/more than one tenant database/);
+
+    // D1 error while cache is cold returns 503 (never 401)
+    resetCfWorkTokenCacheForTest();
+    countedDb.setFail(true);
+    expect((await call(`/v1/sessions/${sessionObj.id}`, { bearer: workToken })).status).toBe(503);
+    countedDb.setFail(false);
+
+    // 7. Archive Session immediately invalidates token
+    expect((await call(`/v1/sessions/${sessionObj.id}/archive`, { method: "POST" })).status).toBe(200);
+    expect((await call(`/v1/sessions/${sessionObj.id}`, { bearer: workToken })).status).toBe(401);
+
+    // 8. Legacy sk-ant-req-v1. backward-compatible auth until expiry
+    const session2 = await (await call("/v1/sessions", {
+      method: "POST",
+      body: { agent: { id: agentObj.id, type: "agent", version: agentObj.version }, environment_id: envObj.id },
+    })).json();
+    const poll2 = await (await call(`/v1/environments/${envObj.id}/work/poll`)).json();
+    const now = new Date();
+    const v1Issuer = new SealedEnvironmentWorkSessionCredentialIssuer({
+      crypto: new WebCryptoAesGcm(root, "managed.environment-work.session-token"),
+      now: () => now,
+      ttlMs: 60_000,
+    });
+    const v1Issued = await v1Issuer.issue({
+      workspaceId: "default",
+      environment: { id: envObj.id } as never,
+      session: { id: session2.id, agent: { skills: [] }, resources: [] } as never,
+      workId: poll2.id,
+    });
+    if (v1Issued.type !== "issued") throw new Error("expected v1 issued");
+    const v1Bound = await v1Issuer.bindToClaim({ secret: v1Issued.secret, claimedAt: now.toISOString(), generation: 1 });
+    const v1Sealed = await new WebCryptoAesGcm(root, "managed.environment-work.secret").encrypt(JSON.stringify(v1Bound.secret));
+    await env.MAIN_DB
+      .prepare("UPDATE managed_environment_work SET state = 'active', sealed_secret = ?, claim_at = ?, claim_generation = 1, work_token_hash = NULL, work_token_expires_at = NULL WHERE id = ?")
+      .bind(v1Sealed, now.getTime(), poll2.id)
+      .run();
+    expect((await call(`/v1/sessions/${session2.id}`, { bearer: v1Bound.secret.sessionsToken })).status).toBe(200);
+  });
 });

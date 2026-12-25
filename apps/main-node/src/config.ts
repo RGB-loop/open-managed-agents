@@ -7,26 +7,36 @@ import { DEFAULT_SESSION_EXECUTION_LEASE_TTL_MS } from "@open-managed-agents/ses
 // at the first line that happens to need a value. createNodeControlPlane()
 // receives the result and never sees the environment again.
 //
-// Two namespaces stay env-shaped on purpose, because their public contracts
-// are: the sandbox provider's own keys (SandboxFactory takes a
-// SandboxFactoryEnv), and nothing else.
+// One namespace stays env-shaped on purpose, because provider adapters read
+// their own provider-specific keys (`E2B_*`, `MABOX_*`, `OPENSANDBOX_*`, …)
+// from `config.sandbox.environment`.
 
 import { mcpOAuthPresetsFromEnvironment, parseConsoleOrigins } from "@open-managed-agents/managed-agents-adapters-http";
 import { nanoid } from "nanoid";
 import { EMPTY_SANDBOX_IMAGE_CATALOG, parseSandboxImageCatalog } from "@open-managed-agents/sandbox";
 
 import {
+  defaultSessionWakeupQueueConfig,
   parseAllowHosts,
+  parseNodeRole,
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
   type BlobBackendConfig,
   type DatabaseConfig,
   type NodeConfig,
   type NodeEnvironment,
   type NodeProcessMode,
+  type NodeRole,
+  type NodeUsageConfig,
   type RealtimeFanoutConfig,
+  type SessionWakeupQueueConfig,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
 } from "@open-managed-agents/control-plane-node";
 
 import { resolveNodeProcessMode, validateNodeProcessEnvironment } from "./process-mode.js";
 import { resolveRealtimeFanout } from "./realtime-fanout.js";
+import { resolveSessionWakeupQueueConfig } from "./session-wakeup-queue.js";
 
 // The typed settings contract lives with the control plane; this module only
 // fills it in from the environment.
@@ -36,6 +46,11 @@ export {
   type DatabaseConfig,
   type NodeConfig,
   type NodeEnvironment,
+  type NodeUsageConfig,
+  type SessionWakeupQueueConfig,
+  type SessionWakeupQueueMode,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
 } from "@open-managed-agents/control-plane-node";
 
 export class NodeConfigError extends TypeError {
@@ -81,6 +96,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
     processMode = resolveNodeProcessMode(env);
     validateNodeProcessEnvironment(env);
   });
+  const role: NodeRole = attempt<NodeRole>("all", () => parseNodeRole(env.OMA_ROLE));
 
   const dbUrl = env.DATABASE_URL ?? "";
   const database: DatabaseConfig =
@@ -159,6 +175,10 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
 
   const memoryQueueRaw = env.MEMORY_QUEUE ?? "auto";
   const memoryQueue: NodeConfig["memoryQueue"] = memoryQueueRaw === "disabled" ? "disabled" : "auto";
+  const sessionWakeupQueue = attempt<SessionWakeupQueueConfig>(
+    defaultSessionWakeupQueueConfig(),
+    () => resolveSessionWakeupQueueConfig(env),
+  );
 
   const email: NodeConfig["email"] = env.SMTP_HOST
     ? (() => {
@@ -181,11 +201,44 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
 
   const skillSourceAllowHosts = attempt<string[]>([], () => parseAllowHosts(env.SKILL_SOURCES_ALLOW_HOSTS));
   const sandboxImages = attempt(EMPTY_SANDBOX_IMAGE_CATALOG, () => parseSandboxImageCatalog(env.SANDBOX_IMAGES));
+  const virtualUnitPricing = env.OMA_VIRTUAL_UNIT_PRICES?.trim()
+    ? attempt<VirtualUnitPricingCatalog | undefined>(undefined, () =>
+        parseVirtualUnitPricingCatalog(env.OMA_VIRTUAL_UNIT_PRICES, "OMA_VIRTUAL_UNIT_PRICES"),
+      )
+    : undefined;
+  const workspaceQuota = env.OMA_WORKSPACE_QUOTA?.trim()
+    ? attempt<WorkspaceQuotaPolicy | undefined>(undefined, () =>
+        parseWorkspaceQuotaPolicy(env.OMA_WORKSPACE_QUOTA, "OMA_WORKSPACE_QUOTA"),
+      )
+    : undefined;
+  const rawQuotaOnError = env.OMA_WORKSPACE_QUOTA_ON_ERROR?.trim();
+  let quotaOnError: NodeUsageConfig["quotaOnError"];
+  if (rawQuotaOnError !== undefined && rawQuotaOnError !== "") {
+    if (rawQuotaOnError === "fail_open" || rawQuotaOnError === "fail_closed") {
+      quotaOnError = rawQuotaOnError;
+    } else {
+      problems.push(
+        `OMA_WORKSPACE_QUOTA_ON_ERROR must be "fail_open" or "fail_closed"; received ${JSON.stringify(rawQuotaOnError)}`,
+      );
+    }
+  }
+  const usage: NodeUsageConfig | undefined =
+    virtualUnitPricing !== undefined || workspaceQuota !== undefined || quotaOnError !== undefined
+      ? {
+          ...(virtualUnitPricing !== undefined && { virtualUnitPricing }),
+          ...(workspaceQuota !== undefined && { workspaceQuota }),
+          ...(quotaOnError !== undefined && { quotaOnError }),
+        }
+      : undefined;
   const executionLeaseTtlMs = integer("OMA_SESSION_EXECUTION_LEASE_TTL_MS", DEFAULT_SESSION_EXECUTION_LEASE_TTL_MS, { min: 3 });
   const executionProgressTimeoutMs = integer("OMA_SESSION_EXECUTION_PROGRESS_TIMEOUT_MS", executionLeaseTtlMs, { min: 1 });
+  const executionReconcileIntervalMs = env.OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS?.trim()
+    ? integer("OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS", 45_000, { min: 1_000 })
+    : undefined;
 
   const config: NodeConfig = {
     processMode,
+    role,
     database,
     auth: {
       disabled: flag("AUTH_DISABLED"),
@@ -199,6 +252,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
     platformRootSecret: env.PLATFORM_ROOT_SECRET,
     blobs: { memory, files },
     memoryQueue,
+    sessionWakeupQueue,
     realtime,
     dreamCurator: env.DREAM_CURATOR_MODE === "dedup" ? "dedup" : "model",
     execution: {
@@ -206,6 +260,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       concurrency: integer("OMA_SESSION_EXECUTION_CONCURRENCY", 8, { min: 1 }),
       leaseTtlMs: executionLeaseTtlMs,
       progressTimeoutMs: executionProgressTimeoutMs,
+      ...(executionReconcileIntervalMs !== undefined ? { reconcileIntervalMs: executionReconcileIntervalMs } : {}),
     },
     workspace: {
       strategy: workspaceStrategy === "checkpoint_restore" ? "checkpoint_restore" : "ephemeral",
@@ -251,6 +306,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       environment: env,
       images: sandboxImages,
     },
+    ...(usage !== undefined && { usage }),
   };
 
   if (problems.length > 0) throw new NodeConfigError(problems);

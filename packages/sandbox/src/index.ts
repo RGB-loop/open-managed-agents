@@ -1,6 +1,6 @@
 // Sandbox-visible resource conventions are owned by the existing core contract.
 export { SESSION_SKILLS_ROOT, SESSION_OUTPUTS_PATH, sessionSkillVersionRoot, sessionOutputsReminder } from "@open-managed-agents/runtime-resource-contract";
-export { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootFromProbe, workspaceRootOf } from "./ports";
+export { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, ensureWritableDirsCommand, workspaceRootFromProbe, workspaceRootOf } from "./ports";
 export type {
   ProcessHandle,
   SandboxManagedProcessSpec,
@@ -13,6 +13,7 @@ export type {
   SandboxCheckpointKind,
   SandboxCheckpointScope,
   SandboxPort,
+  FullHarnessSandboxPort,
   SandboxFactoryCapabilities,
   SandboxExecutor,
   SandboxFactory,
@@ -62,6 +63,38 @@ export {
 } from "./execution-guard";
 
 export {
+  withSandboxReadinessBarrier,
+  SandboxReadinessTimeoutError,
+  type SandboxReadinessBarrier,
+  type SandboxReadinessBarrierOptions,
+} from "./readiness-barrier";
+
+export {
+  initialLazySandboxFsmState,
+  isLazySandboxActive,
+  isLazySandboxDestroyedOrDestroying,
+  hashLazySandboxDiscreteState,
+  stepLazySandboxLifecycle,
+  checkLazySandboxLifecycleInvariants,
+  checkLazySandboxLifecycleTransitionInvariants,
+  type LazySandboxPhase,
+  type LazySandboxFsmState,
+  type LazySandboxFsmInput,
+  type LazySandboxFsmInputType,
+  type LazySandboxFsmEffect,
+  type LazySandboxFsmEffectFor,
+  type LazySandboxFsmRejectionReason,
+  type LazySandboxFsmStepResult,
+  type LazySandboxInvariantViolation,
+} from "./lazy-lifecycle-fsm";
+
+export {
+  LazySandboxDestroyedError,
+  LazySandboxLifecycle,
+  type LazySandboxLifecycleOptions,
+} from "./lazy-lifecycle";
+
+export {
   DefaultSandboxOrchestrator,
   type SandboxOrchestrator,
   type SandboxCapabilities,
@@ -109,6 +142,7 @@ export type {
 export {
   buildAptScript,
   buildFullSetupScript,
+  ENVIRONMENT_PACKAGES_ROOT,
   ENVIRONMENT_PACKAGE_PATHS,
   environmentCommandPath,
   ensureEnvironmentPackages,
@@ -125,4 +159,15 @@ export type {
 } from "./environment-packages";
 
 export { reconcileSandboxResourceEnvironment } from "./resource-environment";
-export type { SessionResourceFacts } from "@open-managed-agents/runtime-resource-contract";
+export {
+  SESSION_MCP_RECEIPTS_CALLS_PATH,
+  SESSION_MCP_RECEIPTS_CAPABILITIES_PATH,
+  SESSION_MCP_RECEIPTS_INDEX_PATH,
+  SESSION_MCP_RECEIPTS_ROOT,
+  sessionMcpReceiptsResourceFact,
+} from "@open-managed-agents/runtime-resource-contract";
+export type {
+  SessionMcpReceiptsMode,
+  SessionMcpReceiptsResourceFact,
+  SessionResourceFacts,
+} from "@open-managed-agents/runtime-resource-contract";

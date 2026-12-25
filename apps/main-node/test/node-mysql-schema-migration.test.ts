@@ -16,7 +16,12 @@ const heldAfterExhaustedSnapshot = "173fcc90-140f-4d11-92d5-9c8d917213e9";
 const runtimeResourceTablesSnapshot = "a569ec0b-0d55-4c2a-bd30-401b50191e4b";
 const sandboxTokenHashesSnapshot = "b328314c-2463-496b-9428-8396e54e5a8c";
 const previousWorkSnapshot = "6f23cfa4-a1c3-4c7a-8efa-040a495a1191";
-const currentSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
+const toolRequestsSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
+const toolRequestMetadataSnapshot = "e60ec3de-eccb-4c9f-8347-e3e4a2788de8";
+const projectionSnapshot = "b527eb1c-e87e-4392-9fa2-8b2843424ec3";
+const ephemeralDeltaAndWakeupSnapshot = "f43950cb-e8af-4a06-ba08-b9cf30bad0d9";
+const workTokenHashSnapshot = "300395d6-a7de-4f10-86c8-8f3a56176383";
+const currentSnapshot = "b854384f-001f-4d5e-b840-584a73d60fbf";
 const migrations = resolve(import.meta.dirname, "../migrations-sqlite");
 
 describe("main-node MySQL snapshot migrations", () => {
@@ -73,6 +78,93 @@ describe("main-node MySQL snapshot migrations", () => {
     expect(drop).toBeGreaterThan(copy);
   });
 
+  it("retains the retired fence table when DROP is denied (least-privilege user)", async () => {
+    const sql = new MigrationSqlClient(sandboxTokenHashesSnapshot, ["tenant_id", "created_at", "id"]);
+    sql.legacyTables.set("runtime_resource_fences", 1);
+    sql.dropDenyError = Object.assign(new Error("DROP command denied to user"), {
+      code: "ER_TABLEACCESS_DENIED_ERROR",
+      errno: 1142,
+    });
+
+    await migrateNodeMysqlSchema(sql, migrations);
+
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) => /UPDATE managed_environment_work/u.test(statement))).toBe(true);
+    expect(sql.legacyTables.has("runtime_resource_fences")).toBe(true);
+  });
+
+  it("rethrows unexpected errors when dropping the retired fence table", async () => {
+    const sql = new MigrationSqlClient(sandboxTokenHashesSnapshot, ["tenant_id", "created_at", "id"]);
+    sql.legacyTables.set("runtime_resource_fences", 1);
+    sql.dropDenyError = new Error("connection lost during drop");
+
+    await expect(migrateNodeMysqlSchema(sql, migrations)).rejects.toThrow("connection lost during drop");
+    expect(sql.snapshotId).toBe(sandboxTokenHashesSnapshot);
+  });
+
+  it("adds published_at_ms, sandbox_token_hashes, publish index, and lock table when upgrading from 0036 (#615)", async () => {
+    const sql = new MigrationSqlClient(toolRequestsSnapshot, []);
+    sql.legacyTables.set("managed_tool_requests", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_tool_requests` ADD COLUMN `published_at_ms` BIGINT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_tool_requests` ADD COLUMN `sandbox_token_hashes` TEXT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /CREATE INDEX `managed_tool_requests_publish_idx` ON `managed_tool_requests`/u.test(statement))).toBe(true);
+    expect(sql.createdTables).toContain("managed_tool_request_locks");
+  });
+
+  it("adds event_seq and rebuildable projection tables when upgrading from 0037 (ADR 0018)", async () => {
+    const sql = new MigrationSqlClient(toolRequestMetadataSnapshot, []);
+    sql.legacyTables.set("managed_session_events", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_session_events` ADD COLUMN `event_seq` BIGINT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /CREATE INDEX `idx_managed_session_events_workspace_session_seq` ON `managed_session_events`/u.test(statement))).toBe(true);
+    expect(sql.createdTables).toContain("session_thread_projection");
+    expect(sql.createdTables).toContain("session_open_calls");
+  });
+
+  it("adds session_ephemeral_deltas and session_scheduled_wakeups when upgrading from 0038", async () => {
+    const sql = new MigrationSqlClient(projectionSnapshot, []);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.createdTables).toContain("session_ephemeral_deltas");
+    expect(sql.createdTables).toContain("session_scheduled_wakeups");
+  });
+
+  it("adds work_token_hash, work_token_expires_at, and index when upgrading from 0039 (#561)", async () => {
+    const sql = new MigrationSqlClient(ephemeralDeltaAndWakeupSnapshot, []);
+    sql.legacyTables.set("managed_environment_work", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_environment_work` ADD COLUMN `work_token_hash` VARCHAR\(191\)/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_environment_work` ADD COLUMN `work_token_expires_at` BIGINT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /CREATE INDEX `idx_managed_environment_work_token_hash` ON `managed_environment_work`/u.test(statement))).toBe(true);
+  });
+
+  it("adds sealed_egress_ca on all three attempt tables when upgrading from 0040 (#590)", async () => {
+    const sql = new MigrationSqlClient(workTokenHashSnapshot, []);
+    sql.legacyTables.set("managed_environment_work", 0);
+    sql.legacyTables.set("managed_session_executions", 0);
+    sql.legacyTables.set("managed_tool_requests", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_environment_work` ADD COLUMN `sealed_egress_ca` TEXT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_session_executions` ADD COLUMN `sealed_egress_ca` TEXT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_tool_requests` ADD COLUMN `sealed_egress_ca` TEXT/u.test(statement))).toBe(true);
+  });
+
   it.each([invitationsSnapshot, previousWorkSnapshot, currentSnapshot])(
     "starts from snapshot %s without DROP permission and retains empty legacy tables",
     async (snapshot) => {
@@ -113,6 +205,7 @@ describe("main-node MySQL snapshot migrations", () => {
 
 class MigrationSqlClient implements SqlClient {
   createdAttributionIndex = false;
+  dropDenyError: Error | null = null;
   readonly createdTables: string[] = [];
   readonly legacyTables = new Map<string, number>();
   readonly statements: string[] = [];
@@ -133,8 +226,13 @@ class MigrationSqlClient implements SqlClient {
 
   async exec(sql: string): Promise<void> {
     this.statements.push(sql);
-    if (/\bDROP\s+TABLE\b/i.test(sql) && !sql.includes("runtime_resource_fences")) {
-      throw new Error("DROP command denied to migration user");
+    if (/\bDROP\s+TABLE\b/i.test(sql)) {
+      if (sql.includes("runtime_resource_fences")) {
+        if (this.dropDenyError) throw this.dropDenyError;
+        this.legacyTables.delete("runtime_resource_fences");
+      } else {
+        throw new Error("DROP command denied to migration user");
+      }
     }
     const created = /CREATE TABLE IF NOT EXISTS `([a-z_]+)`/.exec(sql);
     if (created) this.createdTables.push(created[1]!);

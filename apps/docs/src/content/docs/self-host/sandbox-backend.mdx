@@ -72,6 +72,26 @@ factory reads only its own keys (`E2B_API_KEY`, `BOXRUN_URL`, `SANDBOX_IMAGE`,
 | `daytona` | `@open-managed-agents/sandbox-adapter-daytona` |
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
+| `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
+| `sandboxplease` | `@open-managed-agents/sandbox-adapter-sandboxplease` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
+
+For the Node sandbox backend, select `SANDBOX_PROVIDER=sandboxplease` and set
+`SANDBOXPLEASE_API_KEY`. Install the optional `sandboxplease@0.5.0` SDK in the
+workspace root or include that package in the Docker build's `SANDBOX_PROVIDERS`.
+Set `SANDBOXPLEASE_SANDBOX=e2b` to pin E2B, or omit it to use automatic routing.
+
+Sessions use the Sandbox SDK v2 adapter: commands, files, background and ACP
+processes, managed workers, pause and resume, and snapshots where the chosen
+provider has them. SandboxPlease has no stdin on exec, so a process's stdin is
+a FIFO written by one call per write, which adds a round trip per write.
+`SANDBOXPLEASE_SIZE` sets the size (`small` by default),
+`SANDBOXPLEASE_IDLE_TIMEOUT_MS` the idle timeout (the idle pause plus 15
+minutes by default) and `SANDBOXPLEASE_MAX_LIFETIME_MS` the lifetime of one run
+(1 hour by default). SandboxPlease has no labels, so a sandbox whose handle was
+lost ends on its idle timeout instead of being listed and reaped. Leave
+`SANDBOX_IMAGE` unset for the default template. E2B on credits cannot boot an
+arbitrary container image.
 
 An empty, unknown, or `subprocess` value throws. `OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess`
 loads `@open-managed-agents/sandbox/adapters/local-subprocess` only when
@@ -172,7 +192,7 @@ control plane (`packages/acp-runtime/src/sandbox-agent.ts`).
 
 `acp-sandbox` preparation uses `AcpSandboxAgentStatePort` (`writeFile` and
 `exec` only). Native session artifacts are copied into
-`/workspace/.openma/harness-state/…` at a checkpoint boundary. That is
+`/oma/harness-state/…` at a checkpoint boundary. That is
 filesystem resume of an ACP session id, not a VM fork. Details and the
 retain/delete policy are in
 [Sandbox and persistence contracts](/self-host/sandbox-persistence/#acp-native-session-persistence).
@@ -261,7 +281,7 @@ advertisement with the live ports.
 | Browser | `browser` is an opt-in harness tool (`packages/agent-harness/src/tools.ts`) backed by the Workers `BROWSER` binding and `@open-managed-agents/browser-harness` | **Not a sandbox port.** A new VM backend does not gain a browser by implementing `ManagedSandboxPort`. Billing for an open page is `browser_active_seconds`, fired from the Cloudflare SessionDO |
 | GPU | — | **Gap.** No field on `Environment.config`, `SandboxPort`, `ManagedSandboxPort`, or the conformance catalog |
 | Multi-session | One lease per `(workspace, environment, session, work)`. Cloudflare keys the container by session id | **Gap** for sharing one box across sessions, and **gap** for forking one box into a second session. Sub-agents share the parent box |
-| ACP resume | Files under `/workspace/.openma/…` plus ACP `session/resume` | Requires `writeFile` and `exec`. Native resume is per agent profile. An opaque adapter does not promise it |
+| ACP resume | Files under `/oma/harness-state/…` plus ACP `session/resume` | Requires `writeFile` and `exec`. Native resume is per agent profile. An opaque adapter does not promise it |
 | Process-memory checkpoint | `RuntimeCheckpointPort` | **Gap in every shipped preset.** Provider snapshots are workspace or retained-runtime state until this port is wired |
 
 ### Duplex stdin is part of the ACP contract
@@ -320,7 +340,9 @@ Anything else must be on `PATH` (`command -v`). Success prints
 | Node managed runtime | `createNodeManagedRuntime({ image })` requires an explicit image string. No default |
 | E2B managed runtime | `SANDBOX_IMAGE` is required. The preset throws "SDK base fallback is disabled" when it is empty |
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-slim` when unset |
+| Groundbox `sandboxFactory` | `GROUNDBOX_TEMPLATE`, else `SANDBOX_IMAGE`, else the Groundbox account's default template |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-bookworm` when unset |
+| boxd (Sandbox SDK v2) | `BOXD_SNAPSHOT` (a boxd snapshot name), else boxd's default Ubuntu image. `SANDBOX_IMAGE` is not read |
 
 Those factory defaults apply to the tool-sandbox path. They are not a promise
 that the managed-runtime preset will fill in an image.
@@ -349,9 +371,10 @@ while preparing a sandbox, and puts the installed tool directories on `PATH`.
 A failed install fails the session on both.
 
 - Warm marker `/tmp/.oma-setup-warm` matches → no-op.
-- Only `/workspace/.oma-setup-restored` matches → re-run apt. Language
-  packages live under `/workspace` so a workspace restore brings them back.
-  Apt installs into `/usr`, which the workspace backup does not include.
+- Only `/oma/packages/.oma-setup-restored` matches → re-run apt. Language
+  packages live under `/oma/packages` (outside the task workspace) and are
+  carried alongside checkpoints. Apt installs into `/usr`, which directory
+  checkpoints do not include.
 - Both markers missing → full setup.
 - `gem` is accepted in the input and skipped (the base image has no Ruby).
 - When a catalog sandbox image is selected, its alias is part of both markers.

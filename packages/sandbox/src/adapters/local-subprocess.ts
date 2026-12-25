@@ -44,25 +44,23 @@ import {
   unlinkSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type {
-  ProcessHandle,
-  SandboxManagedProcessSpec,
-  SandboxManagedProcessHandle,
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxExecutor,
-  SandboxFactory,
-  SandboxFactoryContext,
-  SandboxProviderPort,
-  SandboxRuntimeCapabilities,
-  SandboxRuntimeHandle,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  workspaceRootFromProbe,
+  type ProcessHandle,
+  type SandboxManagedProcessSpec,
+  type SandboxManagedProcessHandle,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxExecutor,
+  type SandboxRuntimeCapabilities,
+  type SandboxRuntimeHandle,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "../ports";
 import { randomUUID } from "node:crypto";
-import { rejectSandboxImageSelection } from "../sandbox-images";
 import { getLogger } from "@open-managed-agents/observability";
 
 const moduleLogger = getLogger("local-sandbox");
@@ -70,6 +68,9 @@ const moduleLogger = getLogger("local-sandbox");
 export interface LocalSubprocessSandboxOptions {
   /** Per-session working directory. Created if missing. */
   workdir: string;
+  /** Logical workspace root exposed via `resolveWorkspaceRoot()` (ADR 0016).
+   * Defaults to {@link DEFAULT_WORKSPACE_ROOT} (`/workspace`). */
+  workspaceRoot?: string;
   /**
    * Default command timeout in milliseconds (matches the SandboxExecutor
    * port contract). Per-call timeout overrides this.
@@ -136,6 +137,8 @@ export class ManagedProcessCleanupError extends AggregateError {
 export class LocalSubprocessSandbox
   implements SandboxExecutor, SandboxDuplexProcessPort, SandboxRuntimePort {
   private workdir: string;
+  private readonly workspaceRoot: string;
+  private readonly workspaceRootTokenRe: RegExp | null;
   private readonly relayPort: Promise<number>;
   private defaultTimeoutMs: number;
   private envVars: Record<string, string> = {};
@@ -154,6 +157,15 @@ export class LocalSubprocessSandbox
 
   constructor(opts: LocalSubprocessSandboxOptions) {
     this.workdir = resolve(opts.workdir);
+    this.workspaceRoot = opts.workspaceRoot === undefined
+      ? DEFAULT_WORKSPACE_ROOT
+      : workspaceRootFromProbe(opts.workspaceRoot);
+    this.workspaceRootTokenRe = this.workspaceRoot === DEFAULT_WORKSPACE_ROOT
+      ? null
+      : new RegExp(
+          `(^|[\\s'"=:(\`])(${escapeRegExp(this.workspaceRoot)})(?=$|[\\/\\s'"\`;:)|&<>])`,
+          "g",
+        );
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 120_000;
     this.memoryRoot = opts.memoryRoot ? resolve(opts.memoryRoot) : null;
     this.outputsRoot = opts.outputsRoot ? resolve(opts.outputsRoot) : null;
@@ -163,10 +175,17 @@ export class LocalSubprocessSandbox
       log: (msg) => moduleLogger.info(msg),
     };
     mkdirSync(this.workdir, { recursive: true });
+    // Initialize PLATFORM_ROOT (/oma → <workdir>/.mnt/oma) up front so platform
+    // files (skills, harness state, agent homes, packages) live outside the task tree.
+    mkdirSync(join(this.workdir, ".mnt", "oma"), { recursive: true });
     this.relayPort = this.allocateRelayPort();
     // Acquisition may never reach egress (e.g. rejected runtime settings).
     // Observe rejection now, but preserve it for egressRelayPort to fail closed.
     void this.relayPort.catch(() => undefined);
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.workspaceRoot;
   }
 
   egressRelayPort(): Promise<number> { return this.relayPort; }
@@ -332,7 +351,7 @@ export class LocalSubprocessSandbox
     repoUrl: string,
     options: { branch?: string; targetDir?: string },
   ): Promise<void> {
-    const targetDir = this.resolvePath(options.targetDir ?? "/workspace");
+    const targetDir = this.resolvePath(options.targetDir ?? this.workspaceRoot);
     await fs.mkdir(dirname(targetDir), { recursive: true });
     const args = [
       "clone",
@@ -649,7 +668,9 @@ export class LocalSubprocessSandbox
       // inside the local sandbox so native resume survives a snapshot restore;
       // unrelated /tmp remains host-ephemeral as before.
       normalised = normalised === "/tmp/openma-harness-state" ? ".oma-native-state" : ".oma-native-state/" + normalised.slice("/tmp/openma-harness-state/".length);
-    } else if (normalised.startsWith("/workspace/")) normalised = normalised.slice("/workspace/".length);
+    } else if (normalised.startsWith(`${this.workspaceRoot}/`)) normalised = normalised.slice(this.workspaceRoot.length + 1);
+    else if (normalised === this.workspaceRoot) normalised = "";
+    else if (normalised.startsWith("/workspace/")) normalised = normalised.slice("/workspace/".length);
     else if (normalised === "/workspace") normalised = "";
     else if (normalised.startsWith("/")) normalised = normalised.slice(1);
     if (isAbsolute(normalised)) return normalised; // explicit absolute escape — caller's responsibility
@@ -658,13 +679,14 @@ export class LocalSubprocessSandbox
 
   /**
    * A local subprocess sees host paths, while every real sandbox sees the
-   * logical `/workspace` mount. Translate only an entire logical workspace
+   * logical workspace root. Translate only an entire logical workspace
    * path (not arbitrary strings containing that word) so agent-specific home
    * variables such as CODEX_HOME and CLAUDE_CONFIG_DIR behave identically in
    * local conformance tests.
    */
   private resolveProcessEnvValue(value: string): string {
     return (SANDBOX_ROOTS.some((root) => value === root || value.startsWith(`${root}/`))
+      || value === this.workspaceRoot || value.startsWith(`${this.workspaceRoot}/`)
       || value === "/tmp/openma-harness-state" || value.startsWith("/tmp/openma-harness-state/"))
       ? this.resolvePath(value)
       : value;
@@ -679,11 +701,17 @@ export class LocalSubprocessSandbox
    * workdir is inserted verbatim; keep it free of shell metacharacters.
    */
   private resolveCommandPaths(command: string): string {
-    const roots = command.replace(
+    let rewritten = command.replace(
       SANDBOX_ROOT_TOKEN,
       (_match, lead: string, root: string) => `${lead}${this.resolvePath(root)}`,
     );
-    return roots.replace(
+    if (this.workspaceRootTokenRe !== null) {
+      rewritten = rewritten.replace(
+        this.workspaceRootTokenRe,
+        (_match, lead: string, root: string) => `${lead}${this.resolvePath(root)}`,
+      );
+    }
+    return rewritten.replace(
       TMP_OMA_STATE_TOKEN,
       (_match, lead: string) => `${lead}${this.resolvePath("/tmp/openma-harness-state")}`,
     );
@@ -769,6 +797,10 @@ const SANDBOX_ROOT_TOKEN =
   /(^|[\s'"=:(`])(\/workspace|\/mnt\/memory|\/mnt\/session\/outputs|\/oma)(?=$|[\/\s'"`;:)|&<>])/g;
 const TMP_OMA_STATE_TOKEN =
   /(^|[\s'"=:(`])(\/tmp\/openma-harness-state)(?=$|[\/\s'"`;:)|&<>])/g;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
 
 function makeReadOnlyRecursive(path: string): void {
   let info;
@@ -886,55 +918,28 @@ class BackgroundProcess implements ProcessHandle {
   }
 }
 
-// ── Factory (DIP entry point) ───────────────────────────────────────
+// ── Snapshot helpers (used by LocalSubprocessSandbox & v2 adapter) ──
 
-const LOCAL_PROVIDER = "local-subprocess";
+export const LOCAL_SUBPROCESS_PROVIDER = "local-subprocess";
+const LOCAL_PROVIDER = LOCAL_SUBPROCESS_PROVIDER;
 
 /** Snapshots live next to the Session workdirs, never inside one. */
-function localSnapshotsRoot(workdir: string): string {
+export function localSnapshotsRoot(workdir: string): string {
   return join(dirname(resolve(workdir)), ".oma-snapshots");
 }
 
-/** A snapshot's copy, which must sit directly under the snapshots root. */
-function localSnapshotPath(checkpoint: SandboxCheckpointHandle): string {
-  const path = checkpoint.metadata?.path;
-  if (checkpoint.provider !== LOCAL_PROVIDER || checkpoint.scope !== "portable" || typeof path !== "string"
-    || !/^lsnap_[0-9a-f-]+$/u.test(checkpoint.checkpointId) || resolve(path) !== join(localSnapshotsRoot(checkpoint.sourceRuntimeId), checkpoint.checkpointId)) {
+/** Validate a local-subprocess snapshot path, which must sit directly under its snapshots root. */
+export function resolveLocalSnapshotPath(
+  sourceRuntimeId: string,
+  checkpointId: string,
+  path: unknown,
+): string {
+  if (
+    typeof path !== "string"
+    || !/^lsnap_[0-9a-f-]+$/u.test(checkpointId)
+    || resolve(path) !== join(localSnapshotsRoot(sourceRuntimeId), checkpointId)
+  ) {
     throw new Error("local-subprocess received a checkpoint it did not take");
   }
   return path;
 }
-
-function localSandbox(ctx: SandboxFactoryContext): LocalSubprocessSandbox {
-  return new LocalSubprocessSandbox({ workdir: ctx.workdir, memoryRoot: ctx.memoryRoot, outputsRoot: ctx.outputsRoot });
-}
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (ctx: Parameters<SandboxFactory>[0]) => {
-  rejectSandboxImageSelection("local-subprocess", ctx.image);
-  return localSandbox(ctx);
-}, { capabilities: { allocationIsolation: true } });
-
-/** Finds a sandbox again by its handle (the workdir) and starts a new one
- * from a snapshot copy, so a restarted host keeps the Session's files. */
-export const sandboxProvider: SandboxProviderPort<LocalSubprocessSandbox> = {
-  async create(ctx) {
-    rejectSandboxImageSelection("local-subprocess", ctx.image);
-    return localSandbox(ctx);
-  },
-  async resume(handle, ctx) {
-    if (handle.provider !== LOCAL_PROVIDER || resolve(handle.runtimeId) !== resolve(ctx.workdir) || !existsSync(handle.runtimeId)) {
-      throw new Error(`local-subprocess sandbox ${handle.runtimeId} is gone`);
-    }
-    return localSandbox(ctx);
-  },
-  async restore(checkpoint, ctx) {
-    const path = localSnapshotPath(checkpoint);
-    if (!existsSync(path)) throw new Error(`local-subprocess snapshot ${checkpoint.checkpointId} is gone`);
-    rmSync(ctx.workdir, { recursive: true, force: true });
-    await fs.cp(path, ctx.workdir, { recursive: true, verbatimSymlinks: true });
-    return localSandbox(ctx);
-  },
-  async discard(checkpoint) {
-    rmSync(localSnapshotPath(checkpoint), { recursive: true, force: true });
-  },
-};

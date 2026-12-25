@@ -1,6 +1,11 @@
 import {
-  sandboxProvider,
-  type E2BSandboxExecutor,
+  E2BSandboxExecutor,
+  connectionOptions,
+  createE2BSandbox,
+  creationOptions,
+  loadE2BModule,
+  optionsFromEnvironment,
+  probeE2BWorkspaceRoot,
 } from "@open-managed-agents/sandbox-adapter-e2b";
 import type {
   SandboxFactoryContext,
@@ -61,6 +66,34 @@ function filesStoreFromEnvironment(environment: SandboxFactoryEnv): BlobStore | 
   });
 }
 
+const defaultE2BProvider: ProviderManagedRuntimeProviderPort<E2BSandboxExecutor> = {
+  create: async (ctx, env) => createE2BSandbox(optionsFromEnvironment(env, ctx), await loadE2BModule()),
+  resume: async (handle, _ctx, env) => {
+    if (handle.provider !== "e2b" || !handle.runtimeId) {
+      throw new Error("E2B provider received an incompatible runtime handle");
+    }
+    const options = optionsFromEnvironment(env);
+    const mod = await loadE2BModule();
+    const sandbox = await mod.Sandbox.connect(handle.runtimeId, connectionOptions(options));
+    const workspaceRoot = await probeE2BWorkspaceRoot(sandbox);
+    return new E2BSandboxExecutor(sandbox, { ...options, workspaceRoot });
+  },
+  restore: async (checkpoint, _ctx, env) => {
+    if (
+      checkpoint.provider !== "e2b"
+      || checkpoint.scope !== "portable"
+      || !checkpoint.checkpointId
+    ) {
+      throw new Error("E2B provider received an incompatible portable checkpoint");
+    }
+    const options = optionsFromEnvironment(env);
+    const mod = await loadE2BModule();
+    const sandbox = await mod.Sandbox.create(checkpoint.checkpointId, creationOptions(options));
+    const workspaceRoot = await probeE2BWorkspaceRoot(sandbox);
+    return new E2BSandboxExecutor(sandbox, { ...options, workspaceRoot });
+  },
+};
+
 /**
  * Preconfigured E2B composition. The same adapter works with E2B-compatible
  * endpoints because connection details remain in SandboxFactoryEnv.
@@ -91,7 +124,7 @@ export function createE2BManagedRuntime(options: E2BManagedRuntimeOptions) {
         artifact: { type: "template", reference },
       });
     });
-  const selectedProvider = options.provider ?? sandboxProvider;
+  const selectedProvider = options.provider ?? defaultE2BProvider;
   const withEnvironment = (
     env: SandboxFactoryEnv,
     acquisition: Parameters<ProviderManagedRuntimeProviderPort<E2BSandboxExecutor>["create"]>[2],

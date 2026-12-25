@@ -30,6 +30,8 @@ export interface AgentUrlMcpServerInput {
   name: string;
   type: "url";
   url: string;
+  /** Validated safe non-secret static HTTP headers forwarded by the shared MCP proxy. */
+  headers?: Record<string, string>;
 }
 
 /** OpenMA extension: a standard MCP stdio process launched by the sandbox Agent. */
@@ -110,14 +112,14 @@ export type AgentToolConfigInput =
   | AgentSimpleToolConfigInput<"grep">
   | AgentSimpleToolConfigInput<"codemode">
   | (AgentSimpleToolConfigInput<"web_fetch"> & {
-      allowedDomains?: string[];
-      blockedDomains?: string[];
+      allowedDomains?: string[] | null;
+      blockedDomains?: string[] | null;
       maxContentTokens?: number | null;
       urlSources?: AgentWebFetchURLSources | null;
     })
   | (AgentSimpleToolConfigInput<"web_search"> & {
-      allowedDomains?: string[];
-      blockedDomains?: string[];
+      allowedDomains?: string[] | null;
+      blockedDomains?: string[] | null;
       userLocation?: AgentToolUserLocationInput | null;
     });
 
@@ -162,6 +164,8 @@ export interface AgentUrlMcpServer {
   name: string;
   type: "url";
   url: string;
+  /** Validated safe non-secret static HTTP headers forwarded by the shared MCP proxy. */
+  headers?: Record<string, string>;
 }
 
 export interface AgentStdioMcpServer {

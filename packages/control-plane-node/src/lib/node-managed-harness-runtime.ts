@@ -1,3 +1,14 @@
+/**
+ * Node Managed Harness Runtime adapter (`HarnessRuntime` + `HarnessBroadcastPort`).
+ * Tool-result contract & unified broadcast port: `docs/tool-result-contract.md` (#412 / #413).
+ */
+import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import {
+  buildCustomToolResultProjection,
+  buildToolResultEvent,
+  normalizeToolResultContentBlocks,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
+import { outcomeFeedbackText } from "@open-managed-agents/session-outcomes";
 import { processSessionClocks, type SessionClockRegistry } from "@open-managed-agents/shared";
 import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import type { ModelMessage } from "ai";
@@ -7,13 +18,12 @@ import {
 } from "@open-managed-agents/agent-harness";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 import { getLogger } from "@open-managed-agents/observability";
-import type { ContentBlock, SessionEvent } from "@open-managed-agents/shared";
+import type { SessionEvent } from "@open-managed-agents/shared";
 import type {
   SessionBootstrapEvent,
   RuntimeProducedSessionEvent,
   SessionEventView,
   SessionUsage,
-  ToolResultContentBlock,
 } from "@open-managed-agents/managed-agents-application";
 import {
   createSessionUsageMeter,
@@ -51,13 +61,25 @@ class ManagedNodeHistoryStore implements HistoryStore {
     // orphan tool_result that providers reject.
     const toolUseIds = new Set(events.flatMap((event) =>
       event.type === "agent.tool_use" || event.type === "agent.custom_tool_use" || event.type === "agent.mcp_tool_use" ? [event.id] : []));
+    const mcpToolUseIds = new Set(events.flatMap((event) =>
+      event.type === "agent.mcp_tool_use" ? [event.id] : []));
+    const canonicalToolResultIds = new Set(events.flatMap((event) =>
+      event.type === "agent.tool_result" ? [event.toolUseId]
+        : event.type === "agent.mcp_tool_result" ? [event.mcpToolUseId]
+          : []));
     this.events = [
       ...initialEvents.map(
         (event) => encodeRuntimeSessionEvent(event) as SessionEvent,
       ),
       ...events
-        .filter((event) => event.type !== "user.custom_tool_result" || toolUseIds.has(event.customToolUseId))
-        .map(toHarnessHistoryEvent),
+        .filter((event) => {
+          if (event.type === "user.custom_tool_result") return toolUseIds.has(event.customToolUseId);
+          if (event.type === "user.tool_result") {
+            return toolUseIds.has(event.toolUseId) && !canonicalToolResultIds.has(event.toolUseId);
+          }
+          return true;
+        })
+        .map((event) => toHarnessHistoryEvent(event, mcpToolUseIds)),
     ];
   }
 
@@ -141,7 +163,10 @@ export async function managedNodeEventsToMessagesAsync(
   return messages;
 }
 
-function toHarnessHistoryEvent(event: SessionEventView): SessionEvent {
+function toHarnessHistoryEvent(
+  event: SessionEventView,
+  mcpToolUseIds?: ReadonlySet<string>,
+): SessionEvent {
   if (event.type === "user.define_outcome") {
     const rubric = event.rubric.type === "text"
       ? event.rubric.content
@@ -165,83 +190,43 @@ function toHarnessHistoryEvent(event: SessionEventView): SessionEvent {
     return task;
   }
   if (
-    event.type === "user.custom_tool_result" ||
-    event.type === "user.tool_result"
+    event.type === "span.outcome_evaluation_end" &&
+    event.result === "needs_revision"
   ) {
-    const result: Extract<SessionEvent, { type: "agent.tool_result" }> = {
-      id: event.id,
-      type: "agent.tool_result",
-      tool_use_id:
-        event.type === "user.custom_tool_result"
-          ? event.customToolUseId
-          : event.toolUseId,
-      content: (event.content ?? []).map(toHarnessToolResultContent),
+    const feedback: Extract<SessionEvent, { type: "user.message" }> = {
+      id: `${event.id}:feedback`,
+      type: "user.message",
+      content: [{
+        type: "text",
+        text: outcomeFeedbackText(event.iteration, event.explanation),
+      }],
       ...(event.processedAt != null && { processed_at: event.processedAt }),
     };
-    return result;
+    return feedback;
+  }
+  if (event.type === "user.custom_tool_result") {
+    return buildCustomToolResultProjection({
+      customToolUseId: event.customToolUseId,
+      content: event.content,
+      isError: event.isError === true,
+      id: event.id,
+      processedAt: event.processedAt,
+      sessionThreadId: event.sessionThreadId,
+    }) as SessionEvent;
+  }
+  if (event.type === "user.tool_result") {
+    return buildToolResultEvent({
+      family: mcpToolUseIds?.has(event.toolUseId) ? "mcp" : "builtin",
+      toolUseId: event.toolUseId,
+      content: normalizeToolResultContentBlocks(event.content),
+      isError: event.isError === true,
+      id: event.id,
+      processedAt: event.processedAt,
+      sessionThreadId: event.sessionThreadId,
+      transcriptOnly: true,
+    }) as SessionEvent;
   }
   return encodeRuntimeHistoryEvent(event) as SessionEvent;
-}
-
-function toHarnessToolResultContent(
-  block: ToolResultContentBlock,
-): ContentBlock {
-  if (block.type === "text") return block;
-  if (block.type === "search_result") {
-    return {
-      type: "text",
-      text: JSON.stringify({
-        title: block.title,
-        source: block.source,
-        content: block.content,
-        citations: block.citations,
-      }),
-    };
-  }
-  if (block.type === "image") {
-    switch (block.source.type) {
-      case "base64":
-        return {
-          type: "image",
-          source: {
-            type: "base64",
-            data: block.source.data,
-            media_type: block.source.mediaType,
-          },
-        };
-      case "url":
-        return {
-          type: "image",
-          source: { type: "url", url: block.source.url },
-        };
-      case "file":
-        return {
-          type: "image",
-          source: { type: "file", file_id: block.source.fileId },
-        };
-    }
-  }
-  const source = (() => {
-    switch (block.source.type) {
-      case "base64":
-      case "text":
-        return {
-          type: block.source.type,
-          data: block.source.data,
-          media_type: block.source.mediaType,
-        };
-      case "url":
-        return { type: "url" as const, url: block.source.url };
-      case "file":
-        return { type: "file" as const, file_id: block.source.fileId };
-    }
-  })();
-  return {
-    type: "document",
-    source,
-    ...(typeof block.title === "string" && { title: block.title }),
-    ...(typeof block.context === "string" && { context: block.context }),
-  };
 }
 
 export interface ManagedNodeHarnessRuntimeInput {
@@ -267,6 +252,8 @@ export interface ManagedNodeHarnessRuntimeInput {
    *  projected Session.usage stays cumulative across executions (as on
    *  Cloudflare). Omitted for child threads, whose totals start at 0. */
   usage?: SessionUsage | null;
+  /** Durable CMA tool dispatcher for non-MCP built-in tools. */
+  toolDispatcher?: ToolDispatcherPort;
 }
 
 /** The one meter key of a runtime: each runtime meters exactly one thread. */
@@ -300,11 +287,16 @@ export class ManagedNodeHarnessRuntime implements HarnessRuntime {
   /** Tool calls the harness left for the client (custom tools / `ask`
    * permission): the turn parks in requires_action on them. */
   pendingConfirmations: string[] = [];
+  /** Tool calls durably enqueued for the external tool worker. */
+  pendingDispatches: string[] = [];
+  /** Durable CMA tool dispatcher. */
+  readonly toolDispatcher?: ToolDispatcherPort;
   /** Advertised only when a steering source is wired (see input). */
   readonly takeSteeringInputs?: () => Promise<SessionEvent[]>;
 
   constructor(private readonly input: ManagedNodeHarnessRuntimeInput) {
     this.sessionThreadId = input.sessionThreadId ?? "sthr_primary";
+    this.toolDispatcher = input.toolDispatcher;
     const take = input.takeSteeringInputs;
     if (take !== undefined) {
       this.takeSteeringInputs = async () => {

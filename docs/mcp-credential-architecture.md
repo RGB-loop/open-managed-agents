@@ -4,7 +4,10 @@
 
 ## TL;DR
 
-OMA's **vault** is the single source of truth for upstream credentials (MCP-server tokens, OAuth tokens, API keys). An untrusted agent/container receives only an OpenMA capability; it does not receive the upstream credential. The trusted gateway resolves the Session's declared MCP server and active `vault_ids`, overwrites any caller-supplied `Authorization`, and performs the upstream request. Cloudflare transparent egress performs a fenced live lookup in the trusted Worker outside the container.
+OMA cleanly separates **non-secret Environment plain `env`** from **Vault credentials**, matching the **OpenAI Agents API** reference split while staying 100% compatible with Anthropic's **Claude Managed Agents (CMA)** wire schema:
+
+- **Plain environment variables** (`Environment._oma.env` in CMA, `environment.env` on OpenAI `type: "openai_hosted"` sessions, or `RuntimeEnvironmentExtensionPort` on self-hosted workers) inject **real string values** directly into the sandbox process environment so agent code can read configuration like `NODE_ENV` or `APP_REGION`. Reserved names (`PATH`, `CODEX_*`, `OPENAI_API_KEY`, `OMA_*`, proxy & CA variables) and names overlapping attached Vault credentials are rejected with `400`.
+- **Vault credentials** (`static_bearer`, `mcp_oauth`, `environment_variable`, `cap_cli`) are the single source of truth for upstream secrets. Plaintext secrets **never enter the sandbox**: `environment_variable` and `cap_cli` inject only opaque `oma_vault_*` placeholders substituted at outbound egress on `networking.allowed_hosts` (failing closed with `400` when egress substitution is unavailable), while MCP requests route through the trusted gateway which overwrites any caller-supplied `Authorization`.
 
 This mirrors [Anthropic Managed Agents' "credential proxy outside the harness"](https://www.anthropic.com/engineering/managed-agents) pattern — a prompt-injected agent has no credential to leak because there isn't one in its address space.
 
@@ -39,14 +42,18 @@ Rate limits and destination policy remain necessary blast-radius controls.
 
 | Path | Status | Boundary |
 |---|---|---|
+| Environment plain `env` (`_oma.env`, OpenAI `environment.env`, Runtime Host `plainEnv`) | implemented (Node & Cloudflare) | Real values in sandbox; reserved names & Vault `secret_name`/`cap_cli` collisions rejected with `400` on create/update |
+| Vault `environment_variable` & `cap_cli` placeholder substitution | implemented (Node & Cloudflare) | Opaque `oma_vault_*` placeholders in sandbox; real value substituted only on credential `allowed_hosts`; response headers scrubbed; fails closed with `400` when egress substitution is unavailable |
 | Harness in sandbox → HTTP MCP gateway, Cloudflare and Node | implemented | current Work token + exact Session/server/Vault resolution; upstream bearer is replaced |
 | Cloudflare transparent HTTP/HTTPS egress | enforced | Internet disabled, outbound handler required, complete runtime fence checked before and after Vault lookup, revoke swaps to deny handler |
-| Node sandbox egress proxy (all Node providers) | best effort | signed per-Session pass, selection only in the Session's Vaults via the shared resolver; proxy environment variables are bypassable, so it injects but does not confine egress |
-| E2B, Daytona, LiteBox, BoxRun, OpenSandbox, Sprites (`enforced`) | not implemented | only after a native network/substitution adapter passes conformance |
+| Node sandbox egress proxy (all Node providers) | best effort (`advisory`) | signed/fenced per-attempt token (`oma_sbx_`), gateway-signed leaf certs (#590), selection only in the Session's Vaults via the shared resolver; proxy environment variables are bypassable, so it injects but does not confine egress |
+| E2B, Daytona, LiteBox, BoxRun, OpenSandbox, Sprites (`enforced`) | fail-closed until certified | `ManagedRuntimeHost` rejects `credentialEgress.requirement: "required"` unless a certified `enforced` `CredentialEgressPort` is supplied |
 
-The portable policy/lifecycle contract is `CredentialEgressPort`; it is an
-OpenMA Runtime Host extension and does not add fields to the official Managed
-Agents Work/Environment protocol. See
+The portable policy/lifecycle contract is `CredentialEgressPort` paired with
+`RuntimeEnvironmentExtensionPort` (`createRuntimeEnvironmentExtension` in
+`@open-managed-agents/managed-runtime-host`); both are OpenMA Runtime Host
+extensions that keep Anthropic's public CMA `Environment.config` and Work
+schemas untouched. See
 [`adr/0007-sandbox-credential-egress.md`](./adr/0007-sandbox-credential-egress.md).
 
 ## Architecture diagram
@@ -100,6 +107,54 @@ stores (`McpProxyPorts`):
 - `resolveMcpProxyTarget(ports, { workspaceId, sessionId, serverName })` — for MCP servers, matches by URL
 - `resolveOutboundCredentialByHost(env, services, tenantId, sid, hostname)` (`apps/main/src/lib/outbound-credential.ts`) — for arbitrary HTTPS, matches by hostname
 - `forwardMcpProxyTarget(ports, exchange)` — fetch upstream + auto-refresh on 401 + audit log
+
+## Authoritative MCP Core Semantics Inventory (#542)
+
+Every MCP configuration, authorization, credential, and forwarding rule has
+**one authoritative shared owner** consumed identically by both Node
+(`apps/main-node` / `packages/control-plane-node`) and Cloudflare
+(`apps/main` / `apps/agent`). Platform adapters supply only storage/binding
+plumbing and transport wiring.
+
+### Shared vs Platform-Local Ownership
+
+| Concern / Rule | Authoritative Owner | Enforced On | Notes |
+|---|---|---|---|
+| **MCP configuration contract** (HTTP/stdio transports, safe vs sensitive/reserved/malformed HTTP headers, Vault selection, connection origin, required initialization, request metadata) | `packages/managed-agents-domain/src/mcp.ts` (`@open-managed-agents/domain/mcp`) | Node & Cloudflare | Pure zero-dependency domain contract; re-exported via `managed-agents-ports`, `managed-agents-application`, and `managed-credential-resolver`. |
+| **Saved vs executable vs public projection** | `packages/managed-agents-domain/src/mcp.ts` (`projectPublicHttpMcpTransport`), `packages/openai-agents-compat/src/{resource-mappers,resources,session-mapping}.ts`, `packages/managed-agents-api/src/mappers/agent-definition.ts` | Node & Cloudflare | Standalone OpenAI `Agent` exposes safe non-secret `transport.headers`; embedded OpenAI `AgentSession` omits `headers` (matching `openai@7.15.0` schema); CMA `Agent`/`Session` emits `{ name, type: "url", url }`; runtime/sandbox codecs (`encodeRuntimeSessionStart`, `toLegacyHarnessAgentConfig`) strip static headers so they stay control-plane-only. |
+| **Safe non-secret HTTP header validation & sensitive/malformed header rejection** | `validateMcpHttpHeaders`, `validateAgentMcpServerHeaders` (`packages/managed-agents-domain/src/mcp.ts`) wired into `resources.ts`, `session-mapping.ts`, `AgentsApplicationService`, and `SessionsApplicationService` | Node & Cloudflare | Rejects sensitive headers (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`, `x-auth-token`, secret/token-shaped names, OpenMA token prefixes), reserved/hop-by-hop/control headers (`host`, `x-oma-*`, `cf-*`, `x-forwarded-*`, `mcp-session-id`, etc.), and malformed names/values/duplicates BEFORE admission with typed `400` (`sensitive_mcp_header` / `invalid_mcp_header`), never echoing header values and leaving zero DB or execution side effects. |
+| **Unsupported MCP option rejection** (`stdio`, `connection_origin: "environment"`, `credential_id`, `required: true`, `request_metadata`) | `auditMcpToolOptions` (`packages/managed-agents-domain/src/mcp.ts`) + `createManagedSessionMapping` / `createSandboxOptionalSessionMapping` (`packages/openai-agents-compat`) | Node & Cloudflare | Fails BEFORE Session admission with identical `501 unsupported_feature` (`param: "agent.tools.<index>.<field>"`) and zero side effects on both hosts. |
+| **Environment networking MCP host admission** (`allow_mcp_servers`, `allowed_hosts`) | `packages/managed-agents-domain/src/networking.ts` | Node & Cloudflare | Enforced at Session create/update and harness tool registration (`packages/agent-harness/src/tools.ts`). |
+| **Session ownership, archival, roster-member & declared-target authorization** | `packages/http-routes/src/proxy/{proxy-session,mcp-proxy-target,mcp-proxy-routes}.ts` | Node & Cloudflare | Workspace-scoped lookup (`workspaceId` from authenticated middleware / trusted binding, never request headers); missing, cross-tenant, archived Sessions, undeclared servers, stdio servers, and unpinned roster members all fail closed with `403 forbidden` before reading the request body or contacting upstream. |
+| **Anonymous access vs Vault credential resolution & revocation** | `resolveMcpProxyTarget` (`packages/http-routes/src/proxy/mcp-proxy-target.ts`) + `ManagedCredentialResolver` (`packages/managed-credential-resolver/src/{resolver,selection}.ts`) | Node & Cloudflare | Anonymous forwarding is permitted **only** when `session.vaultIds.length === 0` and no inline token is present. When Vaults are attached, only active non-archived Vaults/credentials owned by the Session's workspace matching `mcpServerUrl` qualify; archived/deleted/foreign Vaults or credentials fail closed (`403`), and store errors propagate (`500`) — never falling back to anonymous access. |
+| **Upstream forwarding, header hygiene & OAuth 401 refresh** | `forwardMcpProxyTarget` + `sendMcpUpstream` (`packages/http-routes/src/proxy/{mcp-proxy-forward,mcp-upstream,forward}.ts`) + `ManagedCredentialResolver.forward` / `refreshCredential` (`packages/managed-credential-resolver/src/{resolver,refresh}.ts`) | Node & Cloudflare | Strips `MCP_PROXY_WITHHELD_HEADERS` and `x-oma-*`, injects `sanitizeSafeMcpHeaders(target.headers)` (defense-in-depth), then sets `Authorization: Bearer <vault_token>` last (never overridable). Refreshes managed `mcp_oauth` once on `401` with revision-checked CAS and active-authority re-check; never refreshes on `403`; never silently retries denied authenticated access anonymously. |
+| **MCP tool selection & Streamable HTTP filtering** | `packages/http-routes/src/proxy/mcp-tool-filter.ts` + `packages/mcp/src/tool-selection.ts` | Node & Cloudflare | Filters `tools/list` (JSON & SSE) and blocks disabled `tools/call` (`-32601`) before contacting upstream. |
+| **MCP tool-result & error event contract** | `packages/session-runtime-contract/src/tool-result.ts` (see [`docs/tool-result-contract.md`](./tool-result-contract.md), #412/#413) | Node & Cloudflare | Shared `agent.mcp_tool_use` / `agent.mcp_tool_result`, `ToolFailureError`, and `HarnessBroadcastPort` writeback. No competing MCP error-event spec. |
+| **Legacy `/v1/oma` MCP compatibility lane** (#460) | Isolated in `legacyCredentials` / `legacy-credential-refresh.ts` / `createLegacySessionMcpProxy` | Node & Cloudflare (retiring) | Kept strictly isolated for pre-existing legacy `/v1/oma` Sessions; never expanded, and managed v1 Sessions never fall back to legacy stores. |
+
+### Justified Platform Capability & Adapter Differences
+
+Only host storage, transport bindings, and explicitly documented runtime
+capabilities differ between Node and Cloudflare:
+
+1. **Store & RPC binding composition**:
+   - **Node** (`packages/control-plane-node/src/modules/{node-managed,node-http}.ts`): wires `McpProxyPorts` directly against SQLite/PostgreSQL/MySQL (`SqlSessionSource`, `ManagedCredentialResolver`, `BlobMcpReceiptStore`), mounts `/v1/oma/mcp-proxy` via `createMcpProxyRoutes`, and binds host harnesses in-process via `createMcpProxyBinding`.
+   - **Cloudflare** (`apps/main/src/routes/mcp-proxy.ts`, `apps/main/src/index.ts`): resolves per-tenant D1 shards (`cfMcpProxyPorts`), mounts `/v1/oma/mcp-proxy` via `createMcpProxyRoutes`, and exposes `McpProxyRpc` (`fetch` via `createMcpProxyBinding`, `mcpForward` via `forwardMcpProxyRequest`) over Cloudflare Workers service bindings (`env.MAIN_MCP`).
+2. **Error envelope on `/v1/oma/mcp-proxy/*` vs `/openai/*`**:
+   - On `/openai/*`, **both** Node and Cloudflare bypass Anthropic `errorEnvelopeMiddleware` and apply `normalizeOpenAIAgentsErrorResponse` + `buildOpenAIAgentsProtocolApi`, yielding byte-for-byte identical OpenAI JSON error envelopes (`{ error: { message, type, param, code } }`).
+   - On `/v1/oma/mcp-proxy/*`, Cloudflare's top-level `errorEnvelopeMiddleware` wraps JSON `4xx`/`5xx` bodies in the Anthropic envelope (`{ type: "error", error: { type, message }, request_id }`), whereas Node returns `{ error: "forbidden" }` directly; HTTP status codes (`401`/`403`/upstream pass-through) and forwarding/auth decisions are identical.
+3. **OpenAI dynamic subagents**:
+   - Node passes `{ dynamicSubagents: true }` to `createSandboxOptionalSessionMapping`; Cloudflare omits it because dynamic OpenAI subagent controls are not yet hosted on Cloudflare. All MCP configuration, header, and option rules are 100% identical on both hosts.
+
+### Saved vs Executable vs Public Projection Contract
+
+| Representation | Stored / Emitted Where | HTTP MCP Transport Shape | Sensitive Headers |
+|---|---|---|---|
+| **Saved configuration** | `managed_agents.document` (`agent.mcpServers` + OpenAI `compatibility` slot) | `{ name, type: "url", url, headers? }` (safe non-secret headers only) | Rejected before save (`400 sensitive_mcp_header`) |
+| **Executable configuration** | `managed_sessions.document` (`session.agent.mcpServers`), read by `resolveMcpProxyTarget` | `{ name, type: "url", url, headers? }` (safe non-secret headers only; stripped from runtime/sandbox snapshots) | Rejected before Session admission (`400 sensitive_mcp_header`) and defense-in-depth stripped by `sanitizeSafeMcpHeaders` |
+| **Public standalone OpenAI `Agent`** | `GET/POST /openai/v1/agents[/:id]` | `transport: { type: "http", server_url, headers }` | Never present |
+| **Public embedded OpenAI `AgentSession`** | `GET/POST /openai/v1/agents/sessions[/:id]` | `transport: { type: "http", server_url }` (`headers` omitted per SDK schema) | Never present |
+| **Public CMA `Agent` / `Session`** | `GET/POST /v1/agents`, `/v1/sessions` | `{ name, type: "url", url }` | Never present |
 
 ## OAuth refresh on 401
 

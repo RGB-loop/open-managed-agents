@@ -25,6 +25,7 @@ describe("Managed Agents SQL adapter boundary", () => {
       "../src/environment-work-secret-cipher.ts",
       "../src/environment-work-sql-persistence.ts",
       "../src/environments-sql-persistence.ts",
+      "../src/ephemeral-delta-sql.ts",
       "../src/files-sql-persistence.ts",
       "../src/index.ts",
       "../src/managed-sessions-composition.ts",
@@ -33,10 +34,12 @@ describe("Managed Agents SQL adapter boundary", () => {
       "../src/memory-store-sql-source.ts",
       "../src/memory-stores-sql-persistence.ts",
       "../src/session-environment-sql-source.ts",
+      "../src/session-event-merged-stream.ts",
       "../src/session-event-polling-stream.ts",
       "../src/session-event-replicated-stream.ts",
       "../src/session-events-sql-persistence.ts",
       "../src/session-execution-context-sql-source.ts",
+      "../src/session-projection-sql.ts",
       "../src/session-resource-secret-sealer.ts",
       "../src/session-resources-sql-persistence.ts",
       "../src/session-runtime-history-sql-source.ts",
@@ -45,6 +48,7 @@ describe("Managed Agents SQL adapter boundary", () => {
       "../src/session-thread-context-sql-source.ts",
       "../src/session-thread-events-sql-persistence.ts",
       "../src/session-threads-sql-persistence.ts",
+      "../src/session-wakeup-sql.ts",
       "../src/sessions-sql-persistence.ts",
       "../src/skills-sql-persistence.ts",
       "../src/tool-dispatch-sql.ts",
@@ -56,6 +60,7 @@ describe("Managed Agents SQL adapter boundary", () => {
       "../src/work-inputs.ts",
       "../src/work-model-egress.ts",
       "../src/work-outcome-interrupt.ts",
+      "../src/workspace-usage-sql-source.ts",
     ]);
 
     for (const source of Object.values(adapterSources)) {

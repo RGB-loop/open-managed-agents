@@ -11,6 +11,7 @@ import type {
 import type Anthropic from "@anthropic-ai/sdk";
 import type { APIPromise } from "@anthropic-ai/sdk/api-promise";
 import type { BidirectionalPageCursor, PageCursor, PagePromise } from "@anthropic-ai/sdk/core/pagination";
+import type { OpenMaEnvironments } from "./environments.js";
 
 export type OpenMaJsonValue =
   | string
@@ -124,8 +125,9 @@ export type OpenMaSessions = Omit<OfficialSessions, "create" | "retrieve" | "upd
 } & {
   list(...args: Parameters<OfficialSessions["list"]>): PagePromise<BidirectionalPageCursor<OpenMaSession>, OpenMaSession>;
 };
-export type OpenMaBeta = Omit<Anthropic["beta"], "agents" | "sessions"> & {
+export type OpenMaBeta = Omit<Anthropic["beta"], "agents" | "environments" | "sessions"> & {
   agents: OpenMaAgents;
+  environments: OpenMaEnvironments;
   sessions: OpenMaSessions;
 };
 
@@ -134,8 +136,10 @@ export interface OpenMaAgentAcpParams {
     id?: string;
     /** Explicit process; exactly one of `command` or `registry` is set. */
     command?: string;
-    /** Pinned ACP registry reference such as `claude-acp@0.94.0`. */
+    /** Pinned ACP registry reference such as `claude-acp@0.94.0` or `pi-acp@0.1.9`. */
     registry?: string;
+    /** Exact Pi SDK version (`@earendil-works/pi-coding-agent`, `>=1.3.0 <2`) for `pi-acp@0.1.9`. */
+    pi_version?: string;
     args?: string[];
     env?: Record<string, string | null>;
     cwd?: string;
@@ -192,8 +196,10 @@ export interface OpenMaAgentAcp {
     id?: string;
     /** Explicit process; exactly one of `command` or `registry` is set. */
     command?: string;
-    /** Pinned ACP registry reference such as `claude-acp@0.94.0`. */
+    /** Pinned ACP registry reference such as `claude-acp@0.94.0` or `pi-acp@0.1.9`. */
     registry?: string;
+    /** Exact Pi SDK version (`@earendil-works/pi-coding-agent`, `>=1.3.0 <2`) for `pi-acp@0.1.9`. */
+    pi_version?: string;
     args?: string[];
     env?: Record<string, string>;
     cwd?: string;

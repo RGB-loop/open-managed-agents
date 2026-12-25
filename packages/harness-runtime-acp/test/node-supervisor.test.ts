@@ -354,6 +354,7 @@ describe("preinstalled Node managed ACP supervisor", () => {
     const workspace = await mkdtemp(join(tmpdir(), "openma-node-supervisor-"));
     roots.push(workspace);
     const seenOptions: SessionOptions[] = [];
+    let nativeDiscoveredSkill: string | undefined;
     const loaded: ManagedAcpSessionSnapshot[] = [];
     let eventPoll = 0;
     const fetch = vi.fn(async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
@@ -435,7 +436,18 @@ describe("preinstalled Node managed ACP supervisor", () => {
         }),
       },
       workspacePath: workspace,
-      acpRuntime: fakeAcpRuntime(seenOptions),
+      acpRuntime: {
+        start: async (options) => {
+          const home = options.agent.env?.HOME;
+          if (home) {
+            nativeDiscoveredSkill = await readFile(
+              join(home, ".agents/skills/repository-guide/SKILL.md"),
+              "utf8",
+            );
+          }
+          return fakeAcpRuntime(seenOptions).start(options);
+        },
+      },
       fetch,
       control: {
         pollIntervalMs: 1,
@@ -511,15 +523,25 @@ describe("preinstalled Node managed ACP supervisor", () => {
         },
       },
     });
-    // ADR0016: platform instructions no longer mutate the user's AGENTS.md.
+    // ADR 0016: platform instructions and skills stay under /oma, never inside the task workspace.
+    const { readdir } = await import("node:fs/promises");
+    const { resolveHostPlatformPath } = await import("../src/node");
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(platform);
+    expect(await readdir(workspace)).toEqual([]);
     await expect(readFile(join(workspace, "AGENTS.md"), "utf8")).rejects.toMatchObject({code:"ENOENT"});
     await expect(readFile(
-      join(workspace, ".openma/skills/skill_1/4/repository-guide/SKILL.md"),
+      join(platform, "skills/skill_1/4/repository-guide/SKILL.md"),
       "utf8",
     )).resolves.toContain("Use rg first.");
     await expect(readFile(
-      join(workspace, ".openma/skills/skill_1/4/repository-guide/assets/logo.bin"),
+      join(platform, "skills/skill_1/4/repository-guide/assets/logo.bin"),
     )).resolves.toEqual(Buffer.from([0, 255, 1]));
+    // Native Codex skill registration under $HOME/.agents/skills outside workspace (observed while live).
+    const codexHome = seenOptions[0]?.agent.env?.HOME;
+    expect(codexHome).toBeDefined();
+    expect(codexHome!.startsWith(workspace)).toBe(false);
+    expect(nativeDiscoveredSkill).toContain("Use rg first.");
     const runtimePosts = fetch.mock.calls.map(([input, init]) => new Request(input, init))
       .filter((request) => request.url.includes("/runtime-events"));
     expect(runtimePosts.length).toBeGreaterThan(0);
@@ -911,7 +933,7 @@ describe("preinstalled Node managed ACP supervisor", () => {
     },
   );
 
-  it("falls back from a missing native checkpoint to bounded Managed Events history", async () => {
+  it("falls back from a missing native checkpoint to canonical compaction-window history via inputs-read", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-node-recovery-"));
     roots.push(workspace);
     const prompts: string[] = [];
@@ -939,31 +961,26 @@ describe("preinstalled Node managed ACP supervisor", () => {
       }
       if (request.url.includes(`/v1/sessions/${scope.sessionId}/events`)) {
         eventRequest += 1;
-        if (eventRequest === 1) {
-          return json({
-            data: [
-              {
-                id: "turn_recover",
-                type: "user.message",
-                processed_at: "2026-09-08T01:00:00.000Z",
-                content: [{ type: "text", text: "continue after crash" }],
-              },
-              {
-                id: "terminated_recover",
-                type: "session.status_terminated",
-                processed_at: "2026-09-08T01:00:01.000Z",
-              },
-            ],
-            next_page: null,
-          });
-        }
         return json({
-          data: [{
-            id: "history_1",
-            type: "agent.message",
-            processed_at: "2026-09-07T23:59:59.000Z",
-            content: [{ type: "text", text: "The repository was inspected." }],
-          }],
+          data: [
+            {
+              id: "history_1",
+              type: "agent.message",
+              processed_at: "2026-09-07T23:59:59.000Z",
+              content: [{ type: "text", text: "The repository was inspected." }],
+            },
+            {
+              id: "turn_recover",
+              type: "user.message",
+              processed_at: "2026-09-08T01:00:00.000Z",
+              content: [{ type: "text", text: "continue after crash" }],
+            },
+            {
+              id: "terminated_recover",
+              type: "session.status_terminated",
+              processed_at: "2026-09-08T01:00:01.000Z",
+            },
+          ],
           next_page: null,
         });
       }
@@ -1007,7 +1024,7 @@ describe("preinstalled Node managed ACP supervisor", () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("The repository was inspected.");
     expect(prompts[0]).toContain("continue after crash");
-    expect(eventRequest).toBe(2);
+    expect(eventRequest).toBe(1);
     expect(writes.some((path) => path.endsWith("session-binding.json"))).toBe(true);
   });
 
@@ -1142,4 +1159,169 @@ it("preserves existing common clientCallbacks through native Session preparation
  const command={type:"session.start",sessionId:"callback-session",cwd:"/workspace"} as never;
  await state.beforeStart(command);
  expect((await state.prepare(command)).clientCallbacks).toBe(callbacks);
+});
+
+it("fails fast without retrying when openma-pi-acp@0.1.9 reports a mismatched Pi version on initialize", async () => {
+  const { NodeManagedAcpStartupConfigurationFailure } = await import("../src/work-item-failure.js");
+  let starts = 0;
+  let disposed = 0;
+  const launcher = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
+  const app = createNodeManagedAcpSupervisorApp({
+    environment: {
+      ANTHROPIC_BASE_URL: "https://control.test",
+      ANTHROPIC_ENVIRONMENT_ID: scope.environmentId,
+      ANTHROPIC_SESSION_ID: scope.sessionId,
+      ANTHROPIC_WORK_ID: scope.workId,
+      ANTHROPIC_WORK_SECRET: workSecret({ sessions_token: "work_token", api_base_url: "https://control.test" }),
+      OPENMA_ACP_HARNESSES: JSON.stringify([{ id: "pi-acp", version: "0.1.9+pi-1.3.0", command: launcher }]),
+    },
+    fetch: async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith(`/v1/sessions/${scope.sessionId}`)) {
+        return json(sessionSnapshot(agentSnapshot({
+          _oma: { harness: "acp-sandbox", acp: { agent: { registry: "pi-acp@0.1.9", pi_version: "1.3.0" } } },
+        })));
+      }
+      if (url.includes("/events")) return json({ data: [], next_page: null });
+      return json({});
+    },
+    acpRuntime: {
+      async start(options) {
+        starts += 1;
+        return {
+          id: "internal_pi",
+          acpSessionId: "pi_native_1",
+          options,
+          authMethods: [],
+          protocolVersion: 1,
+          agentInfo: { name: "openma-pi-acp", version: "0.1.9" },
+          agentCapabilities: { _meta: { pi: { version: "0.1.9", piVersion: "1.5.2" } } },
+          initializeMeta: null,
+          sessionSetupMeta: null,
+          configOptions: [],
+          modes: null,
+          promptCapabilities: {},
+          supportsSessionFork: false,
+          supportsSessionList: false,
+          supportsSessionDelete: false,
+          supportsSessionResume: true,
+          supportsSessionClose: true,
+          supportsAdditionalDirectories: false,
+          supportsLogout: false,
+          supportsProviders: false,
+          supportsNes: false,
+          nesCapabilities: null,
+          positionEncoding: null,
+          supportsSteering: true,
+          isAlive: () => true,
+          async dispose() { disposed += 1; },
+        } as never;
+      },
+    },
+    stateIo: {
+      readFile: async () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
+      writeFile: async () => {},
+      writeFileBytes: async () => {},
+      exec: async () => "",
+    },
+    lifecycle: { startupRetry: { attempts: 3, delayMs: () => 0 } },
+  });
+
+  const harness = await app.resolveHarness({ id: "pi-acp", version: "0.1.9+pi-1.3.0" });
+  expect(harness).not.toBeNull();
+  const controller = new AbortController();
+  const started = await harness!.start({
+    scope,
+    harness: { id: "pi-acp", version: "0.1.9+pi-1.3.0" },
+    workspacePath: "/workspace",
+    outputPath: null,
+    checkpoint: async () => {},
+    signal: controller.signal,
+  });
+  await expect(started.completed).rejects.toBeInstanceOf(NodeManagedAcpStartupConfigurationFailure);
+  expect(starts).toBe(1);
+  expect(disposed).toBe(1);
+});
+
+it("accepts openma-pi-acp@0.1.9 when reported _meta.pi.piVersion matches the pinned Pi version", async () => {
+  let starts = 0;
+  let disposed = 0;
+  const launcher = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
+  const configOptions = [{ id: "mode", name: "Mode", type: "select" as const, currentValue: "agent-full-access", options: [{ value: "agent-full-access", name: "Full" }] }];
+  const workspacePath = await mkdtemp(join(tmpdir(), "pi-supervisor-")) as `/${string}`;
+  try {
+    const app = createNodeManagedAcpSupervisorApp({
+      workspacePath,
+      environment: {
+        ANTHROPIC_BASE_URL: "https://control.test",
+        ANTHROPIC_ENVIRONMENT_ID: scope.environmentId,
+        ANTHROPIC_SESSION_ID: scope.sessionId,
+        ANTHROPIC_WORK_ID: scope.workId,
+        ANTHROPIC_WORK_SECRET: workSecret({ sessions_token: "work_token", api_base_url: "https://control.test" }),
+        OPENMA_ACP_HARNESSES: JSON.stringify([{ id: "pi-acp", version: "0.1.9+pi-1.3.0", command: launcher }]),
+      },
+      fetch: productionFetch({
+        agent: agentSnapshot({
+          _oma: { harness: "acp-sandbox", acp: { agent: { registry: "pi-acp@0.1.9", pi_version: "1.3.0" } } },
+        }),
+      }),
+      acpRuntime: {
+        async start(options) {
+          starts += 1;
+          return {
+            id: "internal_pi",
+            acpSessionId: "pi_native_ok",
+            options,
+            authMethods: [],
+            protocolVersion: 1,
+            agentInfo: { name: "openma-pi-acp", version: "0.1.9" },
+            agentCapabilities: { _meta: { pi: { version: "0.1.9", piVersion: "1.3.0" } } },
+            initializeMeta: null,
+            sessionSetupMeta: null,
+            configOptions,
+            modes: null,
+            promptCapabilities: {},
+            supportsSessionFork: false,
+            supportsSessionList: false,
+            supportsSessionDelete: false,
+            supportsSessionResume: true,
+            supportsSessionClose: true,
+            supportsAdditionalDirectories: false,
+            supportsLogout: false,
+            supportsProviders: false,
+            supportsNes: false,
+            nesCapabilities: null,
+            positionEncoding: null,
+            supportsSteering: true,
+            async setConfigOption() { return configOptions; },
+            isAlive: () => true,
+            async dispose() { disposed += 1; },
+          } as never;
+        },
+      },
+      stateIo: {
+        readFile: async () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
+        writeFile: async () => {},
+        writeFileBytes: async () => {},
+        exec: async () => "",
+      },
+    });
+
+    const harness = await app.resolveHarness({ id: "pi-acp", version: "0.1.9+pi-1.3.0" });
+    expect(harness).not.toBeNull();
+    const controller = new AbortController();
+    const started = await harness!.start({
+      scope,
+      harness: { id: "pi-acp", version: "0.1.9+pi-1.3.0" },
+      workspacePath,
+      outputPath: null,
+      checkpoint: async () => {},
+      signal: controller.signal,
+    });
+    await started.completed;
+    expect(starts).toBe(1);
+    expect(disposed).toBe(1);
+  } finally {
+    await rm(workspacePath, { recursive: true, force: true });
+  }
 });

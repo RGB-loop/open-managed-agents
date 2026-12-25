@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CAP_CLI_SENTINEL, carriesVaultPlaceholder, compileVaultSubstitutions, createVaultPlaceholders, hostMatches,
-  scrubVaultValues, substituteVaultPlaceholders, vaultSandboxCredentialIds, type VaultSubstitutionSecret,
+  scrubVaultValues, substituteVaultPlaceholders, vaultSandboxCredentialIds, vaultSandboxEnvNames, type VaultSubstitutionSecret,
 } from "../src/vault-substitution";
 
 const placeholders = createVaultPlaceholders("test-root-secret");
@@ -62,6 +62,12 @@ describe("compileVaultSubstitutions (design §0.1)", () => {
     const sandboxSide = JSON.stringify(secrets.map((s) => s.substitution));
     for (const value of ["env-secret-value", "open-secret-value", "gh-token", CAP_CLI_SENTINEL]) expect(sandboxSide).not.toContain(value);
     expect(vaultSandboxCredentialIds([rec("a", { type: "environment_variable" }), rec("b", { type: "cap_cli" }), rec("c", { type: "mcp_oauth" }), rec("d", { type: "cap_cli" }, "x")])).toEqual(["a", "b"]);
+    expect(vaultSandboxEnvNames([
+      rec("a", envAuth("API_TOKEN", "v", ["api.example.com"])),
+      rec("b", { type: "cap_cli", cliId: "gh", token: "t" } as { type: string }),
+      rec("c", { type: "static_bearer" }),
+      rec("d", envAuth("ARCHIVED_TOKEN", "v", ["api.example.com"]), "2026-01-01T00:00:00Z"),
+    ], specs)).toEqual(["API_TOKEN", "GH_HOST", "GITHUB_TOKEN"]);
     await expect(compileVaultSubstitutions({ scope, specs, placeholders, records: [rec("x", { type: "cap_cli", cliId: "nope" } as { type: string })] })).rejects.toThrow(/unknown cli_id "nope"/u);
   });
 });
@@ -122,6 +128,7 @@ describe("substituteVaultPlaceholders (design §8.4 rules 2–6)", () => {
   it("scrubs echoed values from response headers and detects placeholders in raw bytes", async () => {
     const f = await fixture();
     expect(scrubVaultValues(new Headers({ "x-echo": "got env-secret-value" }), f.secrets).get("x-echo")).toBe(`got ${f.env}`);
+    expect(scrubVaultValues(new Headers({ "x-echo": "env-secret-value and az-injected-token" }), f.secrets, ["az-injected-token"]).get("x-echo")).toBe(`${f.env} and [redacted]`);
     expect(carriesVaultPlaceholder(new Headers(), new Uint8Array([0xff, ...new TextEncoder().encode(f.env)]).buffer)).toBe(true);
     expect(carriesVaultPlaceholder(new Headers({ authorization: `Basic ${btoa(`u:${f.env}`)}` }), null)).toBe(true);
     expect(carriesVaultPlaceholder(new Headers({ authorization: "Bearer __cap_managed__" }), null)).toBe(false);

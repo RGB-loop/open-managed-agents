@@ -1,6 +1,6 @@
 import { customInvocationPublicationStatements } from "./custom-invocation-publication";
 import { sqliteSourcePositionSql, postgresSourcePositionSql } from "./work-inputs";
-import { decodeSessionEventDocument, encodeSessionEventDocument } from '@open-managed-agents/session-runtime-contract/history';
+import { decodeSessionEventDocument, encodeSessionEventDocument, isRuntimeHistoryEventVisible } from '@open-managed-agents/session-runtime-contract/history';
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type {
   FindRuntimeProjectionSession,
@@ -25,6 +25,7 @@ import {
 } from "@open-managed-agents/managed-agents-application";
 import type { StoredSession } from "@open-managed-agents/session-store";
 import { sessionFromSourceRow } from "./session-sql-source";
+import { createSqlSessionProjectionEventSync } from "./session-projection-sql";
 
 const FAILED_ATTEMPT_SQL = `SELECT 1 FROM managed_session_executions old
       WHERE old.workspace_id = ? AND old.id = ? AND old.session_id = ?
@@ -33,6 +34,42 @@ const FAILED_ATTEMPT_SQL = `SELECT 1 FROM managed_session_executions old
           WHERE newer.workspace_id = old.workspace_id AND newer.session_id = old.session_id AND newer.id <> old.id
             AND (newer.state IN ('queued', 'running') OR newer.admitted_at_ms >= old.admitted_at_ms
               OR newer.settled_at_ms > old.settled_at_ms))`;
+
+const BENIGN_COMPACTION_INTERLEAVED_TYPES = new Set([
+  "session.usage",
+  "session.warning",
+  "aux.model_call",
+  "span.model_request_start",
+  "span.model_request_end",
+  "span.compaction_summarize_start",
+  "span.compaction_summarize_end",
+]);
+
+function compareCanonicalPositions(
+  a: { revision: number; index: number },
+  b: { revision: number; index: number },
+): number {
+  return a.revision - b.revision || a.index - b.index;
+}
+
+function hasUsableSummaryBlocks(summary: unknown): boolean {
+  if (!Array.isArray(summary) || summary.length === 0) return false;
+  return summary.some((block) => {
+    if (block === null || typeof block !== "object") return false;
+    const candidate = block as { type?: unknown; text?: unknown };
+    if (candidate.type === "text") return typeof candidate.text === "string" && candidate.text.trim().length > 0;
+    return candidate.type === "image" || candidate.type === "document";
+  });
+}
+
+function bootstrapSequenceForEventId(sessionId: string, eventId: string): number | null {
+  const prefix = `bootstrap_${sessionId}:`;
+  if (!eventId.startsWith(prefix)) return null;
+  const suffix = eventId.slice(prefix.length);
+  if (!/^(0|[1-9][0-9]{0,15})$/.test(suffix)) return null;
+  const sequence = Number(suffix);
+  return Number.isSafeInteger(sequence) ? sequence : null;
+}
 
 /** Side-effect-free startup lifecycle a claim may project before settling:
  * running, plus the retrying error/rescheduled pair of a failed ACP start. */
@@ -71,6 +108,12 @@ export class SqlSessionRuntimeProjectionPersistence
   readonly #now: () => Date;
   readonly #dialect: "sqlite" | "postgres" | "mysql";
   readonly #warn: (entry: ReturnType<typeof projectionEventIdCollisionWarning>) => void;
+  readonly #onEventsAppended?: (committed: {
+    workspaceId: string;
+    sessionId: string;
+    events: ReadonlyArray<{ seq: number; event: RuntimeProducedSessionEvent; processedAtMs: number }>;
+  }) => Promise<void> | void;
+  #eventSeqColumnPromise: Promise<boolean> | null = null;
 
   constructor(
     private readonly client: SqlClient,
@@ -78,6 +121,13 @@ export class SqlSessionRuntimeProjectionPersistence
       now?: () => Date;
       dialect?: "sqlite" | "postgres" | "mysql";
       warn?: (entry: ReturnType<typeof projectionEventIdCollisionWarning>) => void;
+      onEventsAppended?:
+        | ((committed: {
+            workspaceId: string;
+            sessionId: string;
+            events: ReadonlyArray<{ seq: number; event: RuntimeProducedSessionEvent; processedAtMs: number }>;
+          }) => Promise<void> | void)
+        | null;
     } = {},
   ) {
     this.#dialect = options.dialect ?? "sqlite";
@@ -85,6 +135,39 @@ export class SqlSessionRuntimeProjectionPersistence
     this.#warn = options.warn ?? ((entry) => {
       console.warn(JSON.stringify({ level: "warn", ...entry }));
     });
+    this.#onEventsAppended =
+      options.onEventsAppended === null
+        ? undefined
+        : (options.onEventsAppended ?? createSqlSessionProjectionEventSync(client, { dialect: this.#dialect }));
+  }
+
+  private hasEventSeqColumn(): Promise<boolean> {
+    if (!this.#eventSeqColumnPromise) {
+      this.#eventSeqColumnPromise = (async () => {
+        try {
+          await this.client
+            .prepare("SELECT event_seq FROM managed_session_events LIMIT 0")
+            .all();
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    }
+    return this.#eventSeqColumnPromise;
+  }
+
+  private async nextBaseEventSeq(workspaceId: string, sessionId: string): Promise<number> {
+    const row = await this.client
+      .prepare(
+        `SELECT COALESCE(MAX(event_seq), COUNT(*)) AS base_seq
+         FROM managed_session_events
+         WHERE workspace_id = ? AND session_id = ?`,
+      )
+      .bind(workspaceId, sessionId)
+      .first<{ base_seq: number | string | null }>();
+    const parsed = Number(row?.base_seq ?? 0);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
   }
 
   async findCurrent(
@@ -259,6 +342,8 @@ export class SqlSessionRuntimeProjectionPersistence
       if (current !== null && current.revision !== input.expectedRevision) {
         return { type: "revision_conflict", actualRevision: current.revision };
       }
+      const compactionFailure = await this.verifyCompactionCoverage(input, this.#now().getTime());
+      if (compactionFailure !== null) return compactionFailure;
       return { type: "execution_fence_lost" };
     }
     const guarded = finalization ?? rootGuard ?? startup?.root ?? undefined;
@@ -398,10 +483,16 @@ export class SqlSessionRuntimeProjectionPersistence
         ? { type: "not_found" }
         : { type: "projected", record: current };
     }
+    const compactionFenceFailure = await this.verifyCompactionCoverage(input, now);
+    if (compactionFenceFailure !== null) return compactionFenceFailure;
     const invocationStatements = input.customInvocations?.length
       ? await customInvocationPublicationStatements({sql:this.client,projection:input,turnId:guarded!.turnId,dialect:this.#dialect,fenceSql,fenceBindings}) : [];
     if (invocationStatements === null) return {type:"execution_fence_lost"};
     const sourceById = new Map((input.sourceEvents ?? []).map(event => [event.id, event]));
+    const assignEventSeq = input.events.length > 0 && await this.hasEventSeqColumn();
+    const baseSeq = assignEventSeq
+      ? await this.nextBaseEventSeq(input.workspaceId, input.sessionId)
+      : 0;
     const eventStatements = input.events.map((event, index) => {
       const document = JSON.parse(encodeSessionEventDocument(event,
         { revision: input.expectedRevision + 1, index }, guarded?.turnId ?? fence?.executionId, undefined,
@@ -411,6 +502,32 @@ export class SqlSessionRuntimeProjectionPersistence
       const source = sourceById.get(event.id);
       if (environmentWorkFence !== undefined && source !== undefined) {
         document.source_position.runtime_input = source;
+      }
+      if (assignEventSeq) {
+        return this.client.prepare(
+          `INSERT INTO managed_session_events
+            (workspace_id, session_id, thread_id, id, type, document, processed_at, event_seq)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM managed_sessions
+               WHERE workspace_id = ? AND id = ? AND revision = ?
+            )
+              ${fenceSql}
+           ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
+        ).bind(
+          input.workspaceId,
+          input.sessionId,
+          "sessionThreadId" in event ? event.sessionThreadId ?? null : null,
+          event.id,
+          event.type,
+          JSON.stringify(document),
+          timestamp(event.processedAt),
+          baseSeq + index + 1,
+          input.workspaceId,
+          input.sessionId,
+          input.expectedRevision,
+          ...fenceBindings,
+        );
       }
       return this.client.prepare(
           `INSERT INTO managed_session_events
@@ -498,7 +615,7 @@ export class SqlSessionRuntimeProjectionPersistence
         WHERE workspace_id = ? AND id = ? AND revision = ? ${fenceSql.replace('AND EXISTS (SELECT 1 FROM managed_sessions WHERE workspace_id = ? AND id = ? AND environment_id = ? AND archived_at IS NULL)', 'AND (workspace_id = ? AND id = ? AND environment_id = ? AND archived_at IS NULL)')}${this.#dialect==='mysql'?' FOR UPDATE':''}`,
     ).bind(input.workspaceId, input.sessionId, input.expectedRevision, ...fenceBindings);
     const stop = startup === undefined || environmentWorkFence === undefined ? [] : [this.client.prepare(
-      `UPDATE managed_environment_work SET document = ?, state = 'stopped', claim_worker_id = NULL, revision = revision + 1
+      `UPDATE managed_environment_work SET document = ?, state = 'stopped', claim_worker_id = NULL, sandbox_token_hashes = NULL, sealed_egress_ca = NULL, revision = revision + 1
        WHERE workspace_id = ? AND environment_id = ? AND id = ? AND revision = ?
          AND EXISTS (SELECT 1 FROM managed_sessions WHERE workspace_id = ? AND id = ? AND revision = ?) ${fenceSql}`,
     ).bind(JSON.stringify({ ...JSON.parse(startup.workDocument), state: "stopped",
@@ -562,6 +679,17 @@ export class SqlSessionRuntimeProjectionPersistence
       throw new Error(
         `Runtime projection affected ${updateResult.meta.changes} session rows`,
       );
+    }
+    if (assignEventSeq && this.#onEventsAppended && input.events.length > 0) {
+      await this.#onEventsAppended({
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+        events: input.events.map((event, index) => ({
+          seq: baseSeq + index + 1,
+          event,
+          processedAtMs: timestamp(event.processedAt),
+        })),
+      });
     }
     const projected = await this.findCurrent(input);
     if (projected === null) {
@@ -680,6 +808,238 @@ export class SqlSessionRuntimeProjectionPersistence
       })) return null;
     }
     return {holder:consumedClaim.holder,turnId:proof.turnId,inputId:proof.inputId,inputDocument:proof.expectedDocument,bootstrapSequence,dialect};
+  }
+
+  /** Verify that any newly persisted `agent.thread_context_compacted` carrying
+   * canonical coverage provenance still matches live canonical history on its
+   * thread. Concurrent inputs, interrupts, terminal events, stale/regressive
+   * coverage, or lost Work claims fail closed before any SQL write commits. */
+  private async verifyCompactionCoverage(
+    input: ProjectSessionRuntimeState,
+    now: number,
+  ): Promise<
+    | { type: "execution_fence_lost"; reason?: string }
+    | { type: "revision_conflict"; actualRevision: number }
+    | null
+  > {
+    const compactions = input.events.filter(
+      (event): event is Extract<RuntimeProducedSessionEvent, { type: "agent.thread_context_compacted" }> =>
+        event.type === "agent.thread_context_compacted" && event.coverage !== undefined,
+    );
+    if (compactions.length === 0) return null;
+    const fenceActive = await this.isFenceActive(input, now);
+    const dialect = input.workRootDialect ?? this.#dialect;
+    const positions = dialect === "postgres"
+      ? postgresSourcePositionSql
+      : dialect === "mysql"
+        ? { revision: "work_input_revision", ordinal: "work_input_index", invalid: "work_input_invalid=1" }
+        : sqliteSourcePositionSql;
+    if (!fenceActive) {
+      // A live `user.interrupt` on Environment Work transitions the work row to
+      // `stopping` before the compaction POST arrives. Still fail closed, but
+      // report `compaction_interrupted` if our claim is stopping and an
+      // interrupt landed after the compaction snapshot.
+      const envFence = input.environmentWorkFence;
+      if (envFence !== undefined) {
+        const stopping = await this.client
+          .prepare(
+            `SELECT 1 AS present FROM managed_environment_work
+              WHERE workspace_id = ? AND environment_id = ? AND id = ?
+                AND session_id = ? AND state = 'stopping'
+                AND claim_generation = ? AND claim_at IS NOT NULL
+                AND claim_at + heartbeat_ttl_seconds * 1000 > ?`,
+          )
+          .bind(
+            envFence.workspaceId,
+            envFence.environmentId,
+            envFence.workId,
+            envFence.sessionId,
+            envFence.generation,
+            now,
+          )
+          .first<{ present: number }>();
+        if (stopping !== null) {
+          for (const compaction of compactions) {
+            const coverage = compaction.coverage!;
+            const snapshotPos = { revision: coverage.snapshotRevision, index: coverage.snapshotIndex };
+            const rows = await this.client
+              .prepare(
+                `SELECT document FROM managed_session_events
+                  WHERE workspace_id = ? AND session_id = ? AND type = 'user.interrupt'
+                    AND ${positions.revision} >= ? LIMIT 20`,
+              )
+              .bind(input.workspaceId, input.sessionId, coverage.snapshotRevision)
+              .all<{ document: string }>();
+            for (const row of rows.results ?? []) {
+              const fact = decodeSessionEventDocument(row.document);
+              const raw = JSON.parse(row.document) as Record<string, unknown>;
+              const rowThread = typeof raw.sessionThreadId === "string" && raw.sessionThreadId.length > 0
+                ? raw.sessionThreadId
+                : "sthr_primary";
+              if (
+                fact.position !== undefined
+                && compareCanonicalPositions(fact.position, snapshotPos) > 0
+                && (raw.sessionThreadId == null || rowThread === coverage.sessionThreadId)
+              ) {
+                return { type: "execution_fence_lost", reason: "compaction_interrupted" };
+              }
+            }
+          }
+        }
+      }
+      return { type: "execution_fence_lost" };
+    }
+    const hasInvalidPosition = await this.client
+      .prepare(
+        `SELECT 1 FROM managed_session_events
+          WHERE workspace_id = ? AND session_id = ? AND ${positions.invalid} LIMIT 1`,
+      )
+      .bind(input.workspaceId, input.sessionId)
+      .first();
+    if (hasInvalidPosition !== null) {
+      return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+    }
+    const existingCompactions = await this.client
+      .prepare(
+        `SELECT document FROM managed_session_events
+          WHERE workspace_id = ? AND session_id = ? AND type = 'agent.thread_context_compacted'`,
+      )
+      .bind(input.workspaceId, input.sessionId)
+      .all<{ document: string }>();
+    for (const compaction of compactions) {
+      const coverage = compaction.coverage!;
+      const expectedThread = typeof compaction.sessionThreadId === "string" && compaction.sessionThreadId.length > 0
+        ? compaction.sessionThreadId
+        : "sthr_primary";
+      const fromPosition = { revision: coverage.fromRevision, index: coverage.fromIndex };
+      const throughPosition = { revision: coverage.throughRevision, index: coverage.throughIndex };
+      const snapshotPosition = { revision: coverage.snapshotRevision, index: coverage.snapshotIndex };
+      if (
+        !hasUsableSummaryBlocks(compaction.summary)
+        || coverage.sessionThreadId !== expectedThread
+        || !coverage.throughEventId
+        || compareCanonicalPositions(fromPosition, throughPosition) > 0
+        || compareCanonicalPositions(throughPosition, snapshotPosition) > 0
+        || coverage.snapshotRevision > input.expectedRevision
+      ) {
+        return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+      }
+      const throughBootstrapSeq = bootstrapSequenceForEventId(input.sessionId, coverage.throughEventId);
+      const throughRow = throughBootstrapSeq !== null
+        ? await this.client
+            .prepare(
+              `SELECT document FROM managed_session_initial_events
+                WHERE workspace_id = ? AND session_id = ? AND sequence = ?`,
+            )
+            .bind(input.workspaceId, input.sessionId, throughBootstrapSeq)
+            .first<{ document: string }>()
+        : await this.client
+            .prepare(
+              `SELECT document FROM managed_session_events
+                WHERE workspace_id = ? AND session_id = ? AND id = ?`,
+            )
+            .bind(input.workspaceId, input.sessionId, coverage.throughEventId)
+            .first<{ document: string }>();
+      if (throughRow === null) {
+        return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+      }
+      const throughDecoded = decodeSessionEventDocument(throughRow.document);
+      const throughRaw = JSON.parse(throughRow.document) as Record<string, unknown>;
+      const throughThread = typeof throughRaw.sessionThreadId === "string" && throughRaw.sessionThreadId.length > 0
+        ? throughRaw.sessionThreadId
+        : "sthr_primary";
+      if (
+        !throughDecoded.position
+        || throughDecoded.event.id !== coverage.throughEventId
+        || compareCanonicalPositions(throughDecoded.position, throughPosition) !== 0
+        || throughThread !== coverage.sessionThreadId
+        || !isRuntimeHistoryEventVisible(throughRaw)
+      ) {
+        return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+      }
+      if (compareCanonicalPositions(fromPosition, throughPosition) !== 0) {
+        const fromInitial = fromPosition.revision === 1
+          ? await this.client
+              .prepare(
+                `SELECT 1 FROM managed_session_initial_events
+                  WHERE workspace_id = ? AND session_id = ? AND sequence = ?`,
+              )
+              .bind(input.workspaceId, input.sessionId, fromPosition.index)
+              .first()
+          : null;
+        const fromEvent = fromInitial !== null
+          ? fromInitial
+          : await this.client
+              .prepare(
+                `SELECT 1 FROM managed_session_events
+                  WHERE workspace_id = ? AND session_id = ? AND ${positions.revision} = ? AND ${positions.ordinal} = ? LIMIT 1`,
+              )
+              .bind(input.workspaceId, input.sessionId, fromPosition.revision, fromPosition.index)
+              .first();
+        if (fromEvent === null) {
+          return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+        }
+      }
+      for (const row of existingCompactions.results ?? []) {
+        const existing = decodeSessionEventDocument(row.document);
+        const raw = JSON.parse(row.document) as Record<string, unknown>;
+        const existingThread = typeof raw.sessionThreadId === "string" && raw.sessionThreadId.length > 0
+          ? raw.sessionThreadId
+          : "sthr_primary";
+        if (existingThread !== coverage.sessionThreadId) continue;
+        if (!hasUsableSummaryBlocks(raw.summary)) continue;
+        const existingCoverage = raw.coverage as { throughRevision?: unknown; throughIndex?: unknown } | undefined;
+        const existingFrontier = existingCoverage !== undefined
+          && typeof existingCoverage.throughRevision === "number"
+          && typeof existingCoverage.throughIndex === "number"
+          ? { revision: existingCoverage.throughRevision, index: existingCoverage.throughIndex }
+          : existing.position;
+        if (existingFrontier !== undefined && compareCanonicalPositions(existingFrontier, throughPosition) >= 0) {
+          return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+        }
+      }
+      const tailRows = await this.client
+        .prepare(
+          `SELECT document FROM managed_session_events
+            WHERE workspace_id = ? AND session_id = ? AND ${positions.revision} >= ?
+            ORDER BY ${positions.revision}, ${positions.ordinal} LIMIT 201`,
+        )
+        .bind(input.workspaceId, input.sessionId, coverage.snapshotRevision)
+        .all<{ document: string }>();
+      if ((tailRows.results?.length ?? 0) > 200) {
+        return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+      }
+      for (const row of tailRows.results ?? []) {
+        const fact = decodeSessionEventDocument(row.document);
+        const raw = JSON.parse(row.document) as Record<string, unknown>;
+        if (!fact.position) {
+          return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+        }
+        if (fact.position.revision > input.expectedRevision) {
+          return { type: "revision_conflict", actualRevision: fact.position.revision };
+        }
+        if (compareCanonicalPositions(fact.position, snapshotPosition) <= 0) continue;
+        const rowThread = typeof raw.sessionThreadId === "string" && raw.sessionThreadId.length > 0
+          ? raw.sessionThreadId
+          : "sthr_primary";
+        if (
+          fact.event.type === "user.interrupt"
+          && (raw.sessionThreadId == null || rowThread === coverage.sessionThreadId)
+        ) {
+          return { type: "execution_fence_lost", reason: "compaction_interrupted" };
+        }
+        if (fact.event.type === "session.status_terminated" || fact.event.type === "session.deleted") {
+          return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+        }
+        if (
+          rowThread === coverage.sessionThreadId
+          && !BENIGN_COMPACTION_INTERLEAVED_TYPES.has(fact.event.type)
+        ) {
+          return { type: "execution_fence_lost", reason: "compaction_concurrent_input" };
+        }
+      }
+    }
+    return null;
   }
 
   private async isFenceActive(

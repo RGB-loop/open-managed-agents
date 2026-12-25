@@ -305,6 +305,12 @@ export const managed_environment_work = pgTable(
     runtime_publication_json: text("runtime_publication_json"),
     /** Sandbox token hashes of the current claim; reset by every claim. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** Sealed per-attempt egress CA keypair + public cert PEM (#590); cleared with sandbox_token_hashes. */
+    sealed_egress_ca: text("sealed_egress_ca"),
+    /** SHA-256 hex digest of the current opaque Work sessions_token (#561); reset on claim/stop. */
+    work_token_hash: text("work_token_hash"),
+    /** Epoch-ms expiration of the current opaque Work sessions_token (#561). */
+    work_token_expires_at: bigint("work_token_expires_at", { mode: "number" }),
   },
   (table) => [
     primaryKey({ columns: [table.workspace_id, table.id] }),
@@ -329,6 +335,7 @@ export const managed_environment_work = pgTable(
       table.created_at,
       table.id,
     ),
+    index("idx_managed_environment_work_token_hash").on(table.work_token_hash),
   ],
 );
 
@@ -533,6 +540,8 @@ export const managed_session_events = pgTable(
     type: text("type").notNull(),
     document: text("document").notNull(),
     processed_at: bigint("processed_at", { mode: "number" }).notNull(),
+    /** Immutable per-session monotonic commit sequence (ADR 0018); never mutated by markProcessed. */
+    event_seq: bigint("event_seq", { mode: "number" }),
   },
   (table) => [
     primaryKey({ columns: [table.workspace_id, table.session_id, table.id] }),
@@ -555,6 +564,11 @@ export const managed_session_events = pgTable(
       table.thread_id,
       table.processed_at,
       table.id,
+    ),
+    index("idx_managed_session_events_workspace_session_seq").on(
+      table.workspace_id,
+      table.session_id,
+      table.event_seq,
     ),
   ],
 );

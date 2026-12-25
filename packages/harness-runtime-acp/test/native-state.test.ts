@@ -7,6 +7,7 @@ import { bindAcpAgentState } from "@open-managed-agents/acp-runtime/native-state
 import {
   createAcpNativeSessionState,
   createNodeAcpHarnessStateIo,
+  resolveHostPlatformPath,
 } from "../src/node";
 
 describe("OpenMA-owned ACP native session durability", () => {
@@ -18,17 +19,14 @@ describe("OpenMA-owned ACP native session durability", () => {
 
   it.each([undefined, { id: "codex-acp", version: "1.8.0" }, { id: "codex-acp", version: "1.8.0", digest: "original" }])("restores only the session allowlist with matching harness identity %j", async (harness) => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-acp-native-workspace-"));
-    roots.push(workspace);
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(workspace, platform);
     const sessionId = `session_native_${Date.now()}`;
     const binding = bindAcpAgentState({
       sessionId,
       agent: { id: "codex-acp", command: "codex-acp" },
+      agentHomesRoot: join(platform, "agent-homes"),
     });
-    roots.push(join(
-      tmpdir(),
-      "openma-harness-state/acp",
-      encodeURIComponent(sessionId),
-    ));
     const makeState = () => createAcpNativeSessionState({
       harness,
       io: createNodeAcpHarnessStateIo({ workspacePath: workspace }),
@@ -54,8 +52,8 @@ describe("OpenMA-owned ACP native session durability", () => {
     await first.release({ sessionId, reason: "shutdown" });
 
     await expect(readFile(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/acp-session.json",
     ), "utf8")).resolves.toBe(
@@ -69,11 +67,11 @@ describe("OpenMA-owned ACP native session durability", () => {
     );
 
     await expect(readFile(
-      join(workspace, ".openma/harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/sessions/2026/09/turn.jsonl"),
+      join(platform, "harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/sessions/2026/09/turn.jsonl"),
       "utf8",
     )).resolves.toBe("native transcript\n");
     await expect(readFile(
-      join(workspace, ".openma/harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/config.toml"),
+      join(platform, "harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/config.toml"),
       "utf8",
     )).rejects.toThrow();
 
@@ -104,8 +102,8 @@ describe("OpenMA-owned ACP native session durability", () => {
     });
     await second.checkpoint({ sessionId });
     await expect(readFile(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/acp-session.json",
     ), "utf8")).resolves.toContain(
@@ -136,24 +134,76 @@ describe("OpenMA-owned ACP native session durability", () => {
 
     await second.release({ sessionId, reason: "destroy" });
     await expect(readFile(
-      join(workspace, ".openma/harness-state/acp", encodeURIComponent(sessionId), "codex/v1/acp-session.json"),
+      join(platform, "harness-state/acp", encodeURIComponent(sessionId), "codex/v1/acp-session.json"),
       "utf8",
     )).rejects.toThrow();
   });
 
+  it("falls back to canonical recovery when a pi-acp checkpoint was written by a different Pi version", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "oma-acp-pi-ver-workspace-"));
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(workspace, platform);
+    const sessionId = `session_pi_ver_${Date.now()}`;
+    const launcher130 = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
+    const launcher152 = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/acp-launch.sh";
+    const binding = bindAcpAgentState({
+      sessionId,
+      agent: { id: "pi-acp", command: launcher130 },
+      agentHomesRoot: join(platform, "agent-homes"),
+    });
+    const io = createNodeAcpHarnessStateIo({ workspacePath: workspace });
+
+    const first = createAcpNativeSessionState({
+      harness: { id: "pi-acp", version: "0.1.9+pi-1.3.0" },
+      io,
+      resolveSession: async () => ({ agent: { id: "pi-acp", command: launcher130 } }),
+    });
+    const start = {
+      type: "session.start" as const,
+      sessionId,
+      agentId: "pi-acp",
+      runtime: "cloud" as const,
+    };
+    await first.beforeStart(start);
+    await first.onReady({ type: "session.ready", sessionId, acpSessionId: "pi_sess_130" });
+    await mkdir(`${binding.nativePath}/home/.pi/agent/sessions`, { recursive: true });
+    await writeFile(`${binding.nativePath}/home/.pi/agent/sessions/s.jsonl`, '{"type":"session"}\n');
+    await first.checkpoint({ sessionId, turnId: "turn_1" });
+    await first.release({ sessionId, reason: "shutdown" });
+
+    // Resuming under a different Pi version on the same pi-acp adapter falls back safely.
+    const nextPi = createAcpNativeSessionState({
+      harness: { id: "pi-acp", version: "0.1.9+pi-1.5.2" },
+      io,
+      resolveSession: async () => ({ agent: { id: "pi-acp", command: launcher152 } }),
+    });
+    const prepared = await nextPi.beforeStart({ ...start, canonicalCompletedTurnId: "turn_1" });
+    expect(prepared).toEqual({
+      command: { ...start, acpSessionId: undefined },
+      semanticRecoveryReason: "native-state-stale",
+    });
+    // Incompatible native files must not have been restored into the new runtime home.
+    await expect(readFile(`${binding.nativePath}/home/.pi/agent/sessions/s.jsonl`, "utf8")).rejects.toThrow();
+
+    // Switching adapter versions (0.1.9 -> 0.1.8) still fails closed.
+    const differentAdapter = createAcpNativeSessionState({
+      harness: { id: "pi-acp", version: "0.1.8" },
+      io,
+      resolveSession: async () => ({ agent: { id: "pi-acp", command: "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.8/acp-launch.sh" } }),
+    });
+    await expect(differentAdapter.beforeStart(start)).rejects.toThrow(/harness version/);
+  });
+
   it("rejects a native checkpoint behind the canonical completed-turn watermark", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-acp-stale-workspace-"));
-    roots.push(workspace);
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(workspace, platform);
     const sessionId = `session_stale_${Date.now()}`;
     const binding = bindAcpAgentState({
       sessionId,
       agent: { id: "codex-acp", command: "codex-acp" },
+      agentHomesRoot: join(platform, "agent-homes"),
     });
-    roots.push(join(
-      tmpdir(),
-      "openma-harness-state/acp",
-      encodeURIComponent(sessionId),
-    ));
     const io = createNodeAcpHarnessStateIo({ workspacePath: workspace });
     await io.writeFile(binding.checkpointPath, `${JSON.stringify({
       version: 1,
@@ -162,14 +212,14 @@ describe("OpenMA-owned ACP native session durability", () => {
       last_completed_turn_id: "turn_1",
     })}\n`);
     await mkdir(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/native/sessions",
     ), { recursive: true });
     await writeFile(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/native/sessions/old.jsonl",
     ), "stale transcript\n");
@@ -389,14 +439,15 @@ describe("OpenMA-owned ACP native session durability", () => {
 
 it("resident native validity checks live artifact paths, not only the durable checkpoint copy", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "oma-resident-native-"));
+  const platform = resolveHostPlatformPath(workspace);
   const sessionId = `resident-${crypto.randomUUID()}`;
   const agent = {id:"claude-acp", command:"claude-acp"};
-  const binding = bindAcpAgentState({sessionId,agent});
+  const binding = bindAcpAgentState({sessionId,agent,agentHomesRoot:join(platform,"agent-homes")});
   const state = createAcpNativeSessionState({io:createNodeAcpHarnessStateIo({workspacePath:workspace}),resolveSession:async()=>({agent})});
   try {
     await state.beforeStart({type:"session.start",sessionId,agentId:"agent",runtime:"cloud"});
     const artifact = binding.sessionArtifacts.find(item=>item.requiredForResume)!;
-    const durable = join(workspace, artifact.path.slice("/workspace/".length));
+    const durable = join(platform, artifact.path.slice("/oma/".length));
     await mkdir(durable,{recursive:true});
     await writeFile(join(durable,"retained.json"),"durable checkpoint exists");
     expect(await state.hasRuntimeState(sessionId)).toBe(false);
@@ -408,11 +459,11 @@ it("resident native validity checks live artifact paths, not only the durable ch
     expect(await readFile(join(durable,"retained.json"),"utf8")).toBe("durable checkpoint exists");
   } finally {
     await rm(workspace,{recursive:true,force:true});
-    await rm(join(tmpdir(),"openma-harness-state/acp",sessionId),{recursive:true,force:true});
+    await rm(platform,{recursive:true,force:true});
   }
 });
 
-it.each([1024, 2048, 32000])("restarts a missing resident native session once before each new root, preserving identical historical text and bounded recovery (%i characters)", async maximum => {
+it.each([1024, 2048, 32000])("restarts a missing resident native session once before each new root, preserving identical historical text, verbatim current input, and explicit oversize reporting (%i characters)", async maximum => {
   const { createRecoverableNativeSession } = await import("../src/node");
   const workspace = await mkdtemp(join(tmpdir(), "oma-recovery-prompt-"));
   const sessionId = crypto.randomUUID();
@@ -440,15 +491,19 @@ it.each([1024, 2048, 32000])("restarts a missing resident native session once be
     expect(prompts[2]).toBe("continuation");
     expect(events).toHaveLength(3);
     await native.beforeRootPrompt();
-    for await (const _ of native.session.prompt("head-" + "x".repeat(maximum * 4) + "-tail")) { /* drain */ }
-    expect(String(prompts[3]).length).toBeLessThanOrEqual(maximum);
+    const hugeRequest = "head-" + "x".repeat(maximum * 4) + "-tail";
+    for await (const _ of native.session.prompt(hugeRequest)) { /* drain */ }
+    // Without a summarizer, usable context and the full current request +
+    // platform instructions are preserved verbatim and oversize is reported explicitly.
+    expect(String(prompts[3])).toContain("<openma-platform>\nPinned\n</openma-platform>");
     expect(String(prompts[3])).toContain("Assistant: completed result");
-    expect(String(prompts[3])).toContain("earlier history omitted");
-    expect(String(prompts[3])).toContain("[current request truncated]");
-    expect(String(prompts[3])).toContain("Current request:\nhead-");
-    expect(String(prompts[3])).toMatch(/-tail\n<\/openma-recovery>$/);
+    expect(String(prompts[3])).toContain("Warning: Recovered history exceeded the available context budget");
+    expect(String(prompts[3])).toContain("summarizer_unavailable");
+    expect(String(prompts[3])).not.toContain("[current request truncated]");
+    expect(String(prompts[3])).toContain(`Current request:\n${hugeRequest}\n</openma-recovery>`);
     expect(events).toEqual(["dispose-0","start-1","ready","dispose-1","start-2","ready"]);
-    expect(String(prompts[3])).toContain("</openma-recovery>");
+    await native.beforeRootPrompt();
+    await expect((async () => { for await (const _ of native.session.prompt([{ type: "text", text: "non-string" }] as never)) { /* drain */ } })()).rejects.toThrow("Native recovery requires canonical text input");
   } finally {
     await rm(workspace,{recursive:true,force:true});
     await rm(join(tmpdir(),"openma-harness-state/acp",sessionId),{recursive:true,force:true});

@@ -20,9 +20,21 @@ describe("main-node sandbox provider selection", () => {
       provider: "boxlite",
       modulePath: "@open-managed-agents/sandbox-adapter-litebox",
     });
+    expect(resolveSandboxProviderModule(" Groundbox ")).toEqual({
+      provider: "groundbox",
+      modulePath: "@open-managed-agents/sandbox-adapter-groundbox",
+    });
     expect(resolveSandboxProviderModule("Sprites")).toEqual({
       provider: "sprites",
       modulePath: "@open-managed-agents/managed-runtime-sprites",
+    });
+    expect(resolveSandboxProviderModule(" Mabox ")).toEqual({
+      provider: "mabox",
+      modulePath: "@open-managed-agents/sandbox-adapter-mabox",
+    });
+    expect(resolveSandboxProviderModule(" boxd ")).toEqual({
+      provider: "boxd",
+      modulePath: "@open-managed-agents/sandbox-adapter-boxd",
     });
   });
 
@@ -44,12 +56,25 @@ describe("main-node sandbox provider selection", () => {
     },
   );
 
-  it("loads the OpenSandbox factory and provider port from the selected package", async () => {
-    const selection = resolveSandboxProviderModule("opensandbox");
+  it.each([
+    ["opensandbox", "createOpenSandboxV2Adapter"],
+    ["groundbox", "createGroundboxV2Adapter"],
+    ["mabox", "createMaboxV2Adapter"],
+    ["sandboxplease", "createSandboxPleaseV2Adapter"],
+    ["boxd", "createBoxdV2Adapter"],
+    ["e2b", "createE2BV2Adapter"],
+    ["sprites", "createSpritesV2Adapter"],
+    ["cloudflare-bridge", "createCloudflareBridgeV2Adapter"],
+    ["litebox", "createLiteBoxV2Adapter"],
+    ["boxrun", "createBoxRunV2Adapter"],
+    ["daytona", "createDaytonaV2Adapter"],
+  ] as const)("loads %s as a pure Sandbox SDK v2 provider without legacy v1 exports", async (provider, v2Export) => {
+    const selection = resolveSandboxProviderModule(provider);
     const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
+    expect(adapter).not.toHaveProperty("sandboxFactory");
+    expect(adapter).not.toHaveProperty("sandboxProvider");
+    const v2 = await import(`${selection.modulePath}/v2`);
+    expect(v2[v2Export]).toBeTypeOf("function");
   });
 
   it("does not expose subprocess as a production provider", () => {
@@ -73,7 +98,7 @@ describe("main-node sandbox provider selection", () => {
 
   it("lists the isolated providers when selection is invalid", () => {
     expect(() => resolveSandboxProviderModule("unknown")).toThrow(
-      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b/,
+      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox, sandboxplease, cloudflare-bridge, mabox, boxd/,
     );
   });
 });

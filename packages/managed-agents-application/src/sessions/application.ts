@@ -1,13 +1,19 @@
 import { validateBudgetUpdate } from "./budget";
 import { sessionBootstrapExecutionEvents } from "@open-managed-agents/session-runtime-contract/coordination";
-import type { Agent } from "../domain/agent";
-import type { Session, SessionAgent } from "../domain/session";
-import type { SessionBootstrapEvent } from "../domain/session-bootstrap";
-import type { SessionThreadAgent } from "../domain/session-thread";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
+import type { Session, SessionAgent } from "@open-managed-agents/managed-agents-ports/domain/session";
+import type { SessionBootstrapEvent } from "@open-managed-agents/managed-agents-ports/domain/session-bootstrap";
+import type { SessionThreadAgent } from "@open-managed-agents/managed-agents-ports/domain/session-thread";
 import {
   resolveAgentSkills,
   resolveAgentTools,
 } from "../agents/definition-resolution";
+import { validateAgentMcpServerHeaders } from "@open-managed-agents/domain/mcp";
+import {
+  validateAgentWebToolDomainConfigs,
+  validateSessionAgentNetworking,
+} from "@open-managed-agents/domain/networking";
 import {
   validateAcpStoredToolPermissions,
   validateAcpToolPermissionInput,
@@ -31,17 +37,17 @@ import type {
   UpdateSessionResult,
 } from "../ports/sessions";
 import type { SessionAgentSelector } from "../ports/sessions";
-import type { SessionAgentSourcePort } from "./agent-source";
-import type { SessionEnvironmentSourcePort } from "./environment-source";
+import type { SessionAgentSourcePort } from "@open-managed-agents/managed-agents-ports/sessions/agent-source";
+import type { SessionEnvironmentSourcePort } from "@open-managed-agents/managed-agents-ports/sessions/environment-source";
 import type { SessionStore } from "@open-managed-agents/session-store";
-import type { SessionResourceResolverPort } from "./resource-resolver";
-import type { SessionLifecycleCommandPort } from "../session-execution/lifecycle";
+import type { SessionResourceResolverPort } from "@open-managed-agents/managed-agents-ports/sessions/resource-resolver";
+import type { SessionLifecycleCommandPort } from "@open-managed-agents/managed-agents-ports/session-execution/lifecycle";
 import type { SessionCreateAdmissionPort } from "./admission";
 import type {
   DeploymentSessionLauncherPort,
   LaunchDeploymentSession,
   LaunchDeploymentSessionResult,
-} from "../deployments/session-launcher";
+} from "@open-managed-agents/managed-agents-ports/deployments/session-launcher";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;
@@ -316,6 +322,10 @@ export class SessionsApplicationService
         message: `A multiagent roster member for Agent ${agent.id} was not found`,
       };
     }
+    const invalidMcpHeaders = validateAgentMcpServerHeaders(sessionAgent.mcpServers);
+    if (invalidMcpHeaders !== null) {
+      return { type: "invalid_request", message: invalidMcpHeaders.message };
+    }
     // Same rule as agent create/update: a stored ACP agent with per-tool
     // permissions is rejected here rather than run with them ignored.
     const invalidAcpPermissions =
@@ -324,6 +334,14 @@ export class SessionsApplicationService
         : validateAcpStoredToolPermissions(agent.openma?.harness, agent.tools);
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
+    }
+    if (command.agent.type === "overrides" && command.agent.tools !== undefined) {
+      const invalidWebToolDomains = validateAgentWebToolDomainConfigs(
+        command.agent.tools,
+      );
+      if (invalidWebToolDomains !== null) {
+        return { type: "invalid_request", message: invalidWebToolDomains };
+      }
     }
 
     const environment = await this.dependencies.environments.find({
@@ -337,6 +355,15 @@ export class SessionsApplicationService
       };
     }
 
+    const invalidSessionNetworking = validateSessionAgentNetworking(
+      sessionAgent,
+      environment,
+    );
+    if (invalidSessionNetworking !== null) {
+      return { type: "invalid_request", message: invalidSessionNetworking };
+    }
+
+    const plainEnv = environmentPlainEnv(environment);
     const admission = await this.dependencies.admission.admit({
       workspaceId: this.dependencies.workspaceId,
       agentId: agent.id,
@@ -344,6 +371,7 @@ export class SessionsApplicationService
       isLocalRuntime:
         environment.config.type === "self_hosted" || agent.openma?.runtimeBinding != null,
       vaultIds: command.vaultIds ?? [],
+      ...(plainEnv !== undefined && { environmentPlainEnv: plainEnv }),
     });
     if (admission.type !== "admitted") return admission;
 
@@ -525,6 +553,22 @@ export class SessionsApplicationService
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
     }
+    if (command.agent?.mcpServers !== undefined) {
+      const invalidMcpHeaders = validateAgentMcpServerHeaders(
+        command.agent.mcpServers,
+      );
+      if (invalidMcpHeaders !== null) {
+        return { type: "invalid_request", message: invalidMcpHeaders.message };
+      }
+    }
+    if (command.agent?.tools !== undefined) {
+      const invalidWebToolDomains = validateAgentWebToolDomainConfigs(
+        command.agent.tools,
+      );
+      if (invalidWebToolDomains !== null) {
+        return { type: "invalid_request", message: invalidWebToolDomains };
+      }
+    }
 
     const next: Session = {
       ...current.session,
@@ -547,6 +591,38 @@ export class SessionsApplicationService
       ...(command.vaultIds !== undefined && { vaultIds: command.vaultIds }),
       updatedAt: this.dependencies.clock.now().toISOString(),
     };
+    const updatesVaults = command.vaultIds !== undefined;
+    if (updatesAgent || updatesVaults) {
+      const environment = await this.dependencies.environments.find({
+        workspaceId: this.dependencies.workspaceId,
+        environmentId: current.session.environmentId,
+      });
+      if (environment !== null) {
+        if (updatesAgent) {
+          const invalidSessionNetworking = validateSessionAgentNetworking(
+            next.agent,
+            environment,
+          );
+          if (invalidSessionNetworking !== null) {
+            return { type: "invalid_request", message: invalidSessionNetworking };
+          }
+        }
+        if (updatesVaults && this.dependencies.admission.admitVaultUpdate !== undefined) {
+          const plainEnv = environmentPlainEnv(environment);
+          const vaultDecision = await this.dependencies.admission.admitVaultUpdate({
+            workspaceId: this.dependencies.workspaceId,
+            environmentId: environment.id,
+            isLocalRuntime:
+              environment.config.type === "self_hosted" || next.agent.openma?.runtimeBinding != null,
+            vaultIds: next.vaultIds,
+            ...(plainEnv !== undefined && { environmentPlainEnv: plainEnv }),
+          });
+          if (vaultDecision.type !== "admitted") {
+            return { type: "invalid_request", message: vaultDecision.message };
+          }
+        }
+      }
+    }
     const replaced = await this.dependencies.store.replaceCurrent({
       workspaceId: this.dependencies.workspaceId,
       sessionId: command.sessionId,
@@ -695,6 +771,16 @@ export class SessionsApplicationService
       },
     };
   }
+}
+
+function environmentPlainEnv(
+  environment: Environment,
+): Record<string, string> | undefined {
+  const merged = {
+    ...environment.openma?.runtime?.env,
+    ...environment.openma?.env,
+  };
+  return Object.keys(merged).length === 0 ? undefined : merged;
 }
 
 function sameBudget(

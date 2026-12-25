@@ -45,6 +45,20 @@ export interface Env {
    *  `wrangler r2 bucket notification create`); this binding only exists
    *  if some code path needs to enqueue messages directly (none today). */
   MEMORY_QUEUE?: Queue<R2EventMessage>;
+  HOST_TOOL_QUEUE?: Queue<HostToolQueueMessage>;
+  /** Optional Cloudflare Queue for stateless LLM Brain execution outside `SessionDO`. */
+  HOST_BRAIN_QUEUE?: Queue<HostBrainQueueMessage>;
+  /** Optional Cloudflare Queue for session-execution wakeup delivery & recovery (#589). */
+  SESSION_WAKEUP_QUEUE?: Queue<SessionExecutionWakeupQueueMessage>;
+  /** Optional Cloudflare session backend selector: `"do"` (default) or `"stateless"`. */
+  OMA_CF_SESSION_BACKEND?: string;
+  /** Optional Cloudflare Hyperdrive binding for PostgreSQL stateless runtime state. */
+  HYPERDRIVE?: { readonly connectionString: string };
+  /** Optional direct PostgreSQL URL for Cloudflare stateless Workers outside Hyperdrive. */
+  STATELESS_DATABASE_URL?: string;
+  /** Optional shared Bearer secret guarding `/__internal/stateless/*` endpoints. */
+  STATELESS_INTERNAL_SECRET?: string;
+  OPENMA_WORK_RUNNER_COMMAND?: string;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;
   AI?: Ai;
@@ -69,6 +83,15 @@ export interface Env {
    *  apps/main/src/quotas.ts. The number is the cap; absent or "0" =
    *  feature off (OSS-friendly). Counter key auto-expires next day. */
   SESSION_DAILY_CAP_PER_TENANT?: number;
+  /** Optional JSON virtual-unit pricing catalog (`VirtualUnitPricingCatalog`)
+   *  for white-box spend calculation alongside model list prices. */
+  OMA_VIRTUAL_UNIT_PRICES?: string;
+  /** Optional JSON workspace budget/quota policy (`WorkspaceQuotaPolicy`).
+   *  Unset → admit-all with zero overhead. */
+  OMA_WORKSPACE_QUOTA?: string;
+  /** Error mode if reading workspace usage fails during quota admission:
+   *  "fail_open" (default) or "fail_closed" (503). */
+  OMA_WORKSPACE_QUOTA_ON_ERROR?: string;
   /** Single-upload body size cap in bytes for POST /v1/files and
    *  POST /v1/skills/:id/versions. Default 25MB if unset. */
   UPLOAD_MAX_BYTES?: number;
@@ -393,15 +416,7 @@ export interface Env {
   // Workers, point this at a Hyperdrive connection string for production;
   // direct DSN works in local dev / Node deployments.
   DATABASE_URL?: string;
-  /** Local-ACP-runtime control plane DO. Pairs the user's `oma bridge daemon`
-   *  WebSocket with the ACP-proxy harness inside SessionDO so a session can
-   *  delegate its agent loop to a Claude Code (or other ACP) child running
-   *  on the user's machine. Bound only on apps/main. */
-  RUNTIME_ROOM?: DurableObjectNamespace;
-  /** Service binding from per-env sandbox workers back to the main worker.
-   *  AcpProxyHarness uses this to call /v1/oma/internal/runtime-turn — going
-   *  through HTTP keeps the auth surface narrow (one internal-secret-gated
-   *  endpoint) and avoids a cross-script DO binding. Bound on apps/agent. */
+  /** Service binding from per-env sandbox workers back to the main worker. */
   MAIN?: Fetcher;
   /**
    * R2 S3 API credentials for sandbox containers to mount R2 buckets via
@@ -450,12 +465,18 @@ export interface Env {
   /** E2B continuous-run cap of the account plan in ms (Hobby 3600000, Pro
    *  86400000). Required when SANDBOX_ADAPTER=e2b; no default. */
   E2B_MAX_LIFETIME_MS?: string;
-  /** Files bucket parent key and bucket name for SANDBOX_ADAPTER=e2b native
+  /** Files bucket S3 key and bucket name for Cloudflare Sandbox `mountBucket`
    *  output mounts (set together with R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY,
-   *  or neither for the copy sync). */
+   *  or omit R2_FILES_* to reuse R2_ACCESS_KEY_ID across both buckets). Not
+   *  used by SANDBOX_ADAPTER=e2b, which never passes R2/S3 credentials into
+   *  sandboxes. */
   R2_FILES_ACCESS_KEY_ID?: string;
   R2_FILES_SECRET_ACCESS_KEY?: string;
   FILES_BUCKET_NAME?: string;
+  /** Optional control-plane File API origin for SANDBOX_ADAPTER=e2b unified
+   *  sandbox-token (`rclone-oma`) mounts. When unset, E2B uses control-plane
+   *  copy sync over the Worker R2 bindings. */
+  OMA_STORAGE_GATEWAY_ENDPOINT?: string;
   /** Public HTTPS origin of the control plane; the E2B Vault relay calls
    *  <PUBLIC_BASE_URL>/v1/oma/egress. */
   PUBLIC_BASE_URL?: string;
@@ -468,6 +489,45 @@ export interface Env {
  * The shape mirrors the public R2 events spec; if/when @cloudflare/workers-types
  * exports an official type for this, switch to it.
  */
+export interface HostToolQueueMessage {
+  kind?: "host_tool";
+  workspaceId: string;
+  sessionId: string;
+  doNameKind: "scoped" | "legacy";
+  sandboxId?: string;
+  requestId?: string;
+  sessionThreadId?: string;
+}
+
+export interface HostBrainQueueMessage {
+  kind: "host_brain";
+  workspaceId: string;
+  sessionId: string;
+  threadId: string;
+  doNameKind: "scoped" | "legacy";
+  sandboxId?: string;
+  continuationsOnly?: boolean;
+}
+
+export interface SessionExecutionWakeupQueueMessage {
+  readonly kind?: "session_execution_wakeup";
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly executionId?: string;
+  readonly laneId?: string;
+  readonly reason:
+    | "event_admitted"
+    | "custom_tool_result"
+    | "tool_confirmation"
+    | "bootstrap"
+    | "reconcile"
+    | "redelivery"
+    | "lease_retry"
+    | "handoff"
+    | "interrupt";
+  readonly enqueuedAt: string;
+}
+
 export interface R2EventMessage {
   account: string;
   action:
@@ -482,6 +542,11 @@ export interface R2EventMessage {
     size?: number;
     eTag?: string;
     version?: string;
+  };
+  /** Optional producer attribution for direct queue messages. */
+  actor?: {
+    type: "api_key" | "user" | "agent_session" | "system";
+    id: string;
   };
   eventTime: string;
   copySource?: { bucket: string; object: string };

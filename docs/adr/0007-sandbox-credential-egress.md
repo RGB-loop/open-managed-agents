@@ -188,11 +188,12 @@ need rate limits and should keep heartbeat TTLs short.
 ### Managed sandbox token (#561)
 
 An OpenMA-managed execution attempt hands its sandbox exactly one opaque
-token, shared by the model gateway, MCP gateway, sandbox API and Vault egress:
+token, shared by the model gateway, MCP gateway, sandbox API, sandbox storage
+File API (`/v1/oma/storage`), and Vault egress:
 `oma_sbx_` + 43 base62 random characters + 6 base62 CRC32 characters. The
 token carries no Session data. A token with a bad shape or checksum is rejected
 without a database read. The Session id travels on its own channel: in the path
-for the model and MCP gateways, and as the Basic user name
+for the model, MCP, and storage gateways, and as the Basic user name
 (`Basic base64(<sessionId>:<token>)`) for the sandbox API and egress.
 
 Only the SHA-256 of the random part is stored, as `{h, s}` entries in
@@ -210,8 +211,22 @@ No plaintext token is persisted for recovery.
 `s` is the scope, chosen at issue from where the harness runs: `all` for a
 harness inside the sandbox (`acp-sandbox`), `egress` for a harness outside
 it. The model gateway, MCP gateway and sandbox API admit only `all`; egress
-admits `all` or `egress`. An entry whose scope is missing or unknown is
-rejected, with no permissive default. A re-issue keeps the attempt's scope.
+and the sandbox storage File API (`/v1/oma/storage`) admit `all` or `egress`.
+An entry whose scope is missing or unknown is rejected, with no permissive
+default. A re-issue keeps the attempt's scope.
+
+#### Storage mounts share the single sandbox token (#572, #618)
+
+E2B v2 storage mounts no longer mint or inject R2/S3 temporary credentials
+(`createR2TemporaryCredentials`, `:s3:`, and `RCLONE_S3_*` are retired). When a
+deployment enables gateway-backed mounts (`OMA_STORAGE_GATEWAY_ENDPOINT`),
+`rclone-oma` authenticates against `/v1/oma/storage` using only this same
+per-attempt `oma_sbx_` token. The control plane enforces Session membership,
+active attempt lease (`401` once settled, cancelled, or rotated), and
+`read_only` access (`403`) server-side on every request. When the gateway mount
+is not configured, the control plane syncs Memory Stores and outputs from
+outside the sandbox with zero storage credentials inside the guest. A sandbox
+therefore holds at most one OpenMA credential (`oma_sbx_`).
 
 A store error is `503` (retryable); only a definite rejection is `401`. The
 egress forwarder holds the token in memory only and exits only on `401`.
@@ -231,6 +246,67 @@ No compatibility path: the pre-#561 HMAC relay passes and sealed
 accepted. A sealed `sk-ant-req-v1.` bearer is accepted only as the official
 self-hosted Work `sessions_token` above, checked against the current Work
 claim.
+
+#### Per-attempt gateway-held egress CA and leaf signing (#590)
+
+The in-sandbox loopback relay (`packages/sandbox-egress`) must never generate,
+hold, or persist an egress MITM CA private key (`ca.key` never exists in the
+sandbox). Under guest root / explicit `sudo`, an in-sandbox CA private key
+would let compromised code mint arbitrary TLS certificates trusted by every
+process inside the sandbox (including across attempts on a reused warm
+sandbox).
+
+Instead, OpenMA keeps the egress CA private key exclusively on the control
+plane:
+
+- **Per-attempt ECDSA P-256 CA (`pathlen:0`)**: generated on the gateway at
+  first sandbox-token issuance for an attempt (pure WebCrypto ASN.1/DER, zero
+  extra crypto dependency), encrypted at rest with the dedicated cipher
+  purpose `"managed.egress.ca"` (Node `secrets.cipherFor("managed.egress.ca")`,
+  compatible with pluggable KMS; Cloudflare
+  `new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.egress.ca")`), and
+  stored in `sealed_egress_ca` alongside `sandbox_token_hashes` on
+  `managed_session_executions`, `managed_environment_work`, and
+  `managed_tool_requests` across D1, PostgreSQL, MySQL, and SQLite.
+- **Atomic lifecycle fencing**: every SQL `UPDATE` that clears
+  `sandbox_token_hashes` on claim, requeue, settle, interrupt, cancel, or stop
+  clears `sealed_egress_ca = NULL` in the exact same statement. Rotating the
+  sandbox token within the same attempt (physical sandbox replacement) preserves
+  the attempt's CA; a new attempt mints a fresh CA so leaves from attempt A
+  fail TLS verification against attempt B's CA.
+- **Public CA delivery only**: `binding.json` carries only the public CA
+  certificate (`egressCaCert`), never a private key. The relay atomically
+  updates `.oma-egress/ca.crt` and `.oma-egress/ca-bundle.crt` in place before
+  publishing `ready.json`. As defense-in-depth, `.oma-egress/` is excluded from
+  workspace sync, backups, checkpoints, and snapshots.
+- **Gateway leaf signing (`POST /v1/oma/egress/sign`)**: mounted alongside
+  `resolve` and `forward` with identical `Basic base64(sessionId:token)` auth
+  (`all` or `egress` scope), per-attempt/per-session rate limiting (`429`),
+  strict DNS hostname validation (rejecting wildcards, IP literals, ports,
+  schemes, and injection characters with `400`), and live Vault resolution:
+  only hosts where `resolve` returns `inject === true` are signed (`inject ===
+  false` is rejected with `403`). The gateway itself builds the X.509 v3 leaf
+  (exactly one DNS SAN matching `hostname`, critical `BasicConstraints:
+  CA=false`, critical `KeyUsage: digitalSignature`, `ExtendedKeyUsage:
+  serverAuth`, and short validity bounded by the execution lease) and signs it
+  with the attempt's CA.
+- **Relay behavior and §8.4b resolution**: for `inject === true` hosts, the
+  relay generates an ephemeral P-256 leaf keypair in memory, calls
+  `POST /v1/oma/egress/sign`, caches the signed leaf per `(hostname, ca)`, and
+  fails closed with `502` on signing error — never falling back to direct
+  passthrough or local CA generation. For `inject === false` HTTPS hosts, the
+  relay tunnels the TLS stream directly without MITM. This resolves the §8.4b
+  conflict: `/v1/oma/egress/sign` cannot be abused as an unrestricted signing
+  oracle for arbitrary non-credential domains, while real Vault secrets still
+  never enter the sandbox (cross-credential placeholder misuse on intercepted
+  hosts and plaintext HTTP placeholders remain refused with `403`).
+- **Long-lived process truststore caveat**: updating `ca.crt` and
+  `ca-bundle.crt` atomically in place covers newly spawned clients (`curl`,
+  `gh`, Node, Python, Go) across attempts on a reused warm sandbox, but
+  long-lived processes that cache system or custom truststores once at startup
+  (such as JVMs reading `cacerts` / `javax.net.ssl.trustStore` or resident
+  daemons reading `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` only on boot) will
+  not pick up a rotated attempt CA until restarted or explicitly reloaded.
 
 ## Provider mapping
 
@@ -315,3 +391,74 @@ substitution, stricter startup failures, and provider-specific adapters below
 the Port. That complexity is intentional: a bypassable environment-variable
 proxy is useful for debugging but cannot be represented as a Vault security
 boundary.
+
+---
+
+## Product API alignment: plain `env` vs Vault `environment_variable` (#518)
+
+OpenMA aligns its user-facing environment-variable and secret surfaces with the
+**OpenAI Agents API** reference split while keeping **Claude Managed Agents**
+(`BetaCloudConfigParams`) wire-compatible:
+
+| Mechanism | Reference shape | What lands in sandbox | Where real value lives |
+|---|---|---|---|
+| **Environment plain `env`** | OpenAI `environment.env` (`type: "openai_hosted"`); CMA OpenMA extension `Environment._oma.env` | **Real string values** exported directly into the sandbox process environment (readable by agent code and shell commands) | Environment JSON document (`managed_environments.document` across D1, SQLite, PostgreSQL, MySQL) |
+| **Vault `environment_variable` credential** | OpenAI & CMA Vault `auth.type: "environment_variable"` (`secret_name`, `secret_value`, `networking`, `injection_location`) | **Opaque `oma_vault_*` placeholder only** (HMAC-SHA256 bound to `(workspaceId, sessionId, credentialId)`) | Encrypted Vault store; substituted **only** at outbound egress on `networking.allowed_hosts`, with response headers scrubbed |
+
+### Validation, reserved names, and conflict rejection
+
+Shared zero-dependency rules live in
+`packages/managed-agents-domain/src/env-vars.ts`:
+
+- **Syntax**: POSIX-portable `^[A-Za-z_][A-Za-z0-9_]*$`.
+- **Reserved names** rejected on plain `env` (`_oma.env`, `_oma.runtime.env`,
+  OpenAI `environment.env`, Runtime Host `plainEnv`) **and** Vault
+  `environment_variable` `secret_name`:
+  `PATH`, `CODEX_*`, `OPENAI_API_KEY`, `OMA_*`, `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `all_proxy`,
+  `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`.
+- **Plain `env` vs Vault collision**: Session create and `vault_ids` update
+  return `400 invalid_request_error` if any Environment plain `env` key
+  collides with an attached Vault `environment_variable` `secret_name` or
+  `cap_cli` bootstrap env name (for both CMA and OpenAI sessions).
+- **Fail-closed admission (`SandboxCredentialAdmission`)**: both Node
+  (`packages/control-plane-node`) and Cloudflare (`apps/main`) reject cloud
+  Session create / `vault_ids` update with `400 invalid_request_error` when an
+  attached Vault carries `environment_variable` or `cap_cli` credentials and
+  egress substitution is unavailable (for example missing `PLATFORM_ROOT_SECRET`
+  or non-HTTPS `PUBLIC_BASE_URL` on Node / Cloudflare E2B). Secrets never fall
+  back to plaintext inside the sandbox.
+
+### CMA SDK & Runtime Host extension point
+
+Anthropic's public CMA `Environment.config` (`BetaCloudConfigParams`) carries
+only `type`, `networking`, and `packages` and stays **100% untouched**:
+
+1. **API / `@openma/sdk`**: OpenMA accepts optional plain `env` under the
+   namespaced `_oma` field (`POST /v1/environments`, `POST /v1/environments/:id`
+   with `null` to clear) and exposes typed `_oma.env` on
+   `OpenMA.beta.environments`.
+2. **Runtime Host (`@open-managed-agents/managed-runtime-host`)**: self-hosted
+   workers and provider hosts can compose `RuntimeEnvironmentExtensionPort`
+   (constructed via `createRuntimeEnvironmentExtension`) alongside
+   `CredentialEgressPort` on `createManagedRuntimeHost`,
+   `createManagedRuntimeProviderHost`, or `createManagedEnvironmentWorker` (or
+   set `ManagedRuntimeProfile.plainEnv`). Before compute is allocated,
+   `resolveRuntimeEnvironmentProfile`:
+   - validates `plainEnv` against reserved names;
+   - rejects collisions with `vaultEnvNames`;
+   - auto-escalates `credentialEgress.requirement` to `"required"` whenever
+     `vaultEnvNames` is non-empty (failing closed if no `enforced`
+     `CredentialEgressPort` is wired);
+   - merges `plainEnv` beneath driver-owned `ANTHROPIC_*` worker env vars so
+     official CMA worker credentials remain authoritative.
+
+### Provider fail-closed matrix
+
+| Provider / Runtime | Plain `_oma.env` / `environment.env` | Vault `environment_variable` egress | Behavior when enforced egress is unavailable |
+|---|---|---|---|
+| Cloudflare Sandbox (`OmaOutbound`) | Real values via `setEnvVars` | `enforced` live substitution (`MAIN_MCP.credentialEgress`, `enableInternet = false`) | Fails closed with `400` if `PLATFORM_ROOT_SECRET` is missing |
+| Cloudflare E2B (`SANDBOX_ADAPTER=e2b`) | Real values via `setEnvVars` | Loopback forwarder relay (`advisory` unless wrapped in enforced `CredentialEgressPort`) to HTTPS `/v1/oma/egress` | Fails closed with `400` at Session create if `PUBLIC_BASE_URL` is missing/non-HTTPS; `ManagedRuntimeHost` fails closed for `required` without an `enforced` port |
+| Node self-hosted (Docker / E2B / Daytona / LiteBox / BoxRun / OpenSandbox / Sprites) | Real values via `applyEnvironmentPlainEnv` | Loopback forwarder relay to HTTPS `/v1/oma/egress` (`advisory` unless provider injects an `enforced` `CredentialEgressPort`) | Fails closed with `400` at Session create when `PLATFORM_ROOT_SECRET` or HTTPS `PUBLIC_BASE_URL` is absent; `ManagedRuntimeHost` fails closed for `required` unless driver reports `enforced` |
+| Local subprocess | Real values (trusted local debug) | `advisory` loopback relay only; never claims `enforced` | Rejected by `ManagedRuntimeHost` when `credentialEgress.requirement === "required"` |

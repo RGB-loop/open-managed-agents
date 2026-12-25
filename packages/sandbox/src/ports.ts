@@ -220,9 +220,24 @@ export async function workspaceRootOf(sandbox: Pick<SandboxPort, "resolveWorkspa
   return (await sandbox.resolveWorkspaceRoot?.()) ?? DEFAULT_WORKSPACE_ROOT;
 }
 
+/** Shell command that creates every directory in `paths` and makes it writable
+ * by the active sandbox user (falling back to passwordless `sudo -n` when an
+ * unprivileged image `USER` cannot create top-level roots such as `/oma`). */
+export function ensureWritableDirsCommand(paths: readonly string[]): string {
+  return paths
+    .map((dir) => {
+      const q = `'${dir.replaceAll("'", `'\\''`)}'`;
+      return `(mkdir -p ${q} && test -w ${q}) || (sudo -n mkdir -p ${q} && sudo -n chown "$(id -u):$(id -g)" ${q})`;
+    })
+    .join(" && ");
+}
+
 export interface SandboxPort {
   /** Stable loopback relay port for runtimes sharing a host network. */
   egressRelayPort?(): Promise<number>;
+  /** Optional guest-local HTTP proxy URL (for example an air-gapped microVM's
+   *  vsock forwarder) that the in-sandbox credential relay chains through. */
+  egressUpstreamProxy?(): Promise<string | undefined>;
   exec(command: string, timeout?: number): Promise<string>;
   /**
    * Absolute directory the agent works in, resolved once when the sandbox
@@ -282,6 +297,15 @@ export interface SandboxPort {
    */
   renewActivityTimeout?(): Promise<void>;
 }
+
+/** Full harness-ready sandbox surface required by new providers
+ * (CONTRIBUTING.md "Harness primitive completeness"): base tool execution,
+ * runtime lifecycle, 3-pipe ACP duplex stdio, and pure-env managed launch. */
+export type FullHarnessSandboxPort =
+  & SandboxPort
+  & SandboxRuntimePort
+  & SandboxDuplexProcessPort
+  & SandboxManagedProcessPort;
 
 /**
  * @deprecated Use `SandboxPort`. Kept as a source-compatible migration alias

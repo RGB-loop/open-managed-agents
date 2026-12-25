@@ -42,6 +42,7 @@ can suspend and resume it.
 | `e2b` | E2B sandboxes. Provider suspend/resume plus a provider memory snapshot (still not an OpenMA checkpoint). |
 | `daytona` | Daytona workspaces: stable names, ownership labels, stop/start, portable filesystem snapshots, activity-renewal lease. |
 | `litebox` / `boxrun` | See class 1 — BoxLite retained boxes also implement suspend/resume, but their storage is best-effort, host-local. |
+| `boxd` | `SANDBOX_PROVIDER=boxd`: one isolated boxd machine (a full Ubuntu VM) per Session sandbox through the official SDK (`sandbox-adapter-boxd`). A Sandbox SDK v2 adapter: idle pause hibernates the machine and resume wakes it; no checkpoints or environment snapshots. See [boxd](/self-host/sandbox/boxd/). |
 
 **Pick this when** you want long-lived, resumable dev boxes without operating
 Kubernetes.
@@ -159,9 +160,13 @@ do):
   `CredentialEgressPort` via the driver's `options.credentialEgress`. On
   Node/Docker the `oma-vault` compose sidecar is an HTTPS-proxy sidecar —
   advisory, and bypassable by the sandbox. Separately, an Environment's
-  `networking.allowed_hosts` (limited mode) is enforced only inside the
-  `web_fetch` tool; `bash`, `curl`, `web_search`, and MCP calls are not
-  restricted by it.
+  `networking.allowed_hosts` (limited mode) is enforced for `web_fetch`,
+  `web_search`, and MCP server access (including Session create/update 400
+  checks when `allow_mcp_servers` is `false` or tool `allowed_domains` exceed
+  `allowed_hosts`); universal sandbox-layer `bash`/`curl` egress enforcement
+  across all drivers is tracked in #295. For the full breakdown of
+  `CredentialEgressPort` tiers, placeholder substitution, and networking
+  enforcement, see [Egress & credentials](/concepts/egress-and-credentials/).
 </Aside>
 
 ## How to pick
@@ -187,6 +192,7 @@ Per-driver setup guides:
 - [Node + Docker](/self-host/sandbox/docker/)
 - [E2B](/self-host/sandbox/e2b/)
 - [Daytona](/self-host/sandbox/daytona/)
+- [Groundbox](/self-host/sandbox/groundbox/)
 - [Modal](/self-host/sandbox/modal/)
 - [Fly Sprites](/self-host/sandbox/sprites/)
 - [Vercel Sandbox](/self-host/sandbox/vercel/)

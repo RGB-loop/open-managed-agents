@@ -3,7 +3,7 @@
   "name": "managed-agents",
   "main": "src/index.ts",
   "compatibility_date": "2025-04-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
 
   // ─────────────────────────────────────────────────────────────────────
   // SELF-HOST BASELINE
@@ -29,8 +29,7 @@
       "/auth-info",
       "/health",
       "/linear/*",
-      "/linear-setup/*",
-      "/agents/runtime/*"
+      "/linear-setup/*"
     ]
   },
 
@@ -70,12 +69,6 @@
     { "binding": "INTEGRATIONS_DB", "database_name": "openma-integrations", "database_id": "<set-by-setup-cf-sh>", "migrations_dir": "migrations-integrations" }
   ],
 
-  "durable_objects": {
-    "bindings": [
-      { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
-    ]
-  },
-
   // Cloudflare Email Service (public beta) — transactional email
   "send_email": [
     { "name": "SEND_EMAIL" }
@@ -110,6 +103,10 @@
     {
       "tag": "v5",
       "new_sqlite_classes": ["RuntimeRoom"]
+    },
+    {
+      "tag": "v6",
+      "deleted_classes": ["RuntimeRoom"]
     }
   ],
 
@@ -153,6 +150,14 @@
   // still audit (inline write to D1 in the route handler), but agent FUSE
   // writes are not audited in dev. Documented in README.
   "queues": {
+    "producers": [
+      { "binding": "MEMORY_QUEUE", "queue": "managed-agents-memory-events" }
+      // Optional session-execution wakeup recovery queue (#589); when omitted,
+      // the bounded `session-execution-wakeup-recovery` cron wakes SessionDO directly:
+      // ,{ "binding": "SESSION_WAKEUP_QUEUE", "queue": "managed-agents-session-wakeup" }
+      // Optional stateless CF backend wake queue (requires `OMA_CF_SESSION_BACKEND = "stateless"`):
+      // ,{ "binding": "HOST_BRAIN_QUEUE", "queue": "managed-agents-host-brain" }
+    ],
     "consumers": [
       {
         "queue": "managed-agents-memory-events",
@@ -215,11 +220,6 @@
         { "binding": "AUTH_DB_03",      "database_name": "openma-auth-shard-03", "database_id": "a4f72551-7ce7-4da3-a33e-f4abb00bb86f", "migrations_dir": "migrations" },
         { "binding": "INTEGRATIONS_DB", "database_name": "openma-integrations",  "database_id": "36f67512-b0d7-4300-9d57-f265cd9d3075", "migrations_dir": "migrations-integrations" }
       ],
-      "durable_objects": {
-        "bindings": [
-          { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
-        ]
-      },
       "send_email": [
         { "name": "SEND_EMAIL" }
       ],
@@ -243,6 +243,9 @@
         { "name": "RL_UPLOAD_TENANT",   "namespace_id": "1007", "simple": { "limit": 30, "period": 60 } }
       ],
       "queues": {
+        "producers": [
+          { "binding": "MEMORY_QUEUE", "queue": "managed-agents-memory-events" }
+        ],
         "consumers": [
           {
             "queue": "managed-agents-memory-events",
@@ -292,7 +295,12 @@
       // staging — `managed-agents-lane-mem-anthropic` (lane worker)
       // owns them in this account and CF allows only one consumer per
       // queue. Re-add only if lane is decommissioned.
-      "queues": { "consumers": [] },
+      "queues": {
+        "producers": [
+          { "binding": "MEMORY_QUEUE", "queue": "managed-agents-memory-events-staging" }
+        ],
+        "consumers": []
+      },
       "send_email": [
         { "name": "SEND_EMAIL" }
       ],
@@ -301,11 +309,6 @@
         { "binding": "SANDBOX_sandbox_default", "service": "sandbox-default-staging" },
         { "binding": "INTEGRATIONS", "service": "managed-agents-integrations-staging" }
       ],
-      "durable_objects": {
-        "bindings": [
-          { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
-        ]
-      },
       "limits": { "cpu_ms": 300000 },
       "observability": { "enabled": true },
       "analytics_engine_datasets": [

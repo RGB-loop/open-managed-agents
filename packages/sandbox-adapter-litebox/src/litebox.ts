@@ -1,37 +1,103 @@
-// BoxLite (aka Litebox) implementation of SandboxExecutor.
+// BoxLite (aka Litebox) implementation of FullHarnessSandboxPort.
 //
 // BoxLite (https://github.com/boxlite-ai/boxlite, npm: @boxlite-ai/boxlite)
 // is a local-first micro-VM sandbox — each box gets its own kernel via
-// Firecracker. Hardware-level isolation, no daemon required, ships a
-// Rust core with a Node.js binding. The selling point vs LocalSubprocess:
-// real isolation against `rm -rf /` from a prompt-injected agent without
-// needing the operator to run docker.
+// Firecracker / libkrun. Hardware-level isolation, no daemon required, ships a
+// Rust core with a Node.js binding.
 //
 // Driver dep is a peer with peerDependenciesMeta.optional — caller installs:
 //   pnpm add @boxlite-ai/boxlite
 //
-// SDK shape (as of @boxlite-ai/boxlite 0.13.x):
-//   const box = new SimpleBox({ image, env, volumes, ... })
-//   await box.exec("sh", ["-c", command], env, { timeoutSecs })
-//   await box.copyIn(hostPath, containerPath)
-//   await box.copyOut(containerPath, hostPath)
-//   await box.stop()
-//
-// Lazy-create: BoxLite's box is created on first exec(), so any
-// configuration that needs to land BEFORE creation (volumes, image, env)
-// must be collected via setEnvVars / mountMemoryStore / ctor opts before
-// the first exec/readFile/writeFile call. We track this via `created` —
-// once true, mutating ops that affect ctor opts throw.
+// Lazy-create: BoxLite's box is created on first exec/readFile/writeFile via
+// the shared LazySandboxLifecycle FSM, so any configuration that needs to land
+// BEFORE creation (volumes, image, env) must be collected via setEnvVars /
+// mountMemoryStore / ctor opts while in `idle`. Once creation starts (`creating`
+// or `ready`), mutating ops that affect ctor opts throw; once `destroy()` is
+// called, all operations fail closed.
 
-import type { ProcessHandle, SandboxExecutor, SandboxFactory } from "@open-managed-agents/sandbox";
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  LazySandboxLifecycle,
+  PLATFORM_ROOT,
+  SandboxGoneError,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
+  type FullHarnessSandboxPort,
+  type ProcessHandle,
+  type SandboxCheckpointHandle,
+  type SandboxCheckpointKind,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessSpec,
+  type SandboxManagedProcessHandle,
+  type SandboxManagedProcessSpec,
+  type SandboxRuntimeCapabilities,
+  type SandboxRuntimeHandle,
+  type SandboxRuntimeStatus,
+  type SandboxSessionOutputMountPort,
+} from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 import { promises as fs, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { getLogger } from "@open-managed-agents/observability";
 
+export const LITEBOX_PROVIDER = "litebox";
+export const LITEBOX_DEFAULT_IMAGE = "node:22-bookworm";
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const moduleLogger = getLogger("litebox-sandbox");
+
+export interface LiteBoxStreamStdin {
+  write(data: Buffer): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface LiteBoxStreamOutput {
+  next(): Promise<string | null>;
+}
+
+export interface LiteBoxStreamExecution {
+  stdin(): Promise<LiteBoxStreamStdin>;
+  stdout(): Promise<LiteBoxStreamOutput>;
+  stderr(): Promise<LiteBoxStreamOutput>;
+  wait(): Promise<{ exitCode: number; errorMessage?: string }>;
+  kill(): Promise<void>;
+  signal?(signal: number): Promise<void>;
+}
+
+export interface LiteBoxBoxInfo {
+  id: string;
+  name?: string;
+  state: { status: string; running: boolean };
+}
+
+export interface LiteBoxNativeBox {
+  readonly id: string;
+  readonly name: string | null;
+  info(): Promise<LiteBoxBoxInfo>;
+  exec(
+    command: string,
+    args?: string[] | null,
+    env?: Array<[string, string]> | null,
+    tty?: boolean | null,
+    user?: string | null,
+    timeoutSecs?: number | null,
+    workingDir?: string | null,
+  ): Promise<LiteBoxStreamExecution>;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  copyIn(hostPath: string, containerDest: string, options?: unknown): Promise<void>;
+  copyOut(containerSrc: string, hostDest: string, options?: unknown): Promise<void>;
+}
+
+export interface LiteBoxRuntimeClient {
+  create(options: Record<string, unknown>, name?: string | null): Promise<LiteBoxNativeBox>;
+  get(idOrName: string): Promise<LiteBoxNativeBox | null>;
+  remove(idOrName: string, force?: boolean | null): Promise<void>;
+  close?(): void;
+}
 
 export interface LiteBoxSandboxOptions {
   /** Container image. Default: `node:22-bookworm` (includes git for Managed repository resources). */
@@ -55,6 +121,13 @@ export interface LiteBoxSandboxOptions {
   /** Host-owned lifecycle root for copy staging. The factory binds this to
    *  the session workdir so crash leftovers are reaped with the session. */
   scratchRoot?: string;
+  /** Pre-created native BoxLite handle (used by the Sandbox SDK v2 adapter). */
+  native?: {
+    box: LiteBoxNativeBox;
+    client: LiteBoxRuntimeClient;
+  };
+  /** Resolved workspace root (ADR 0016). Probed on create/attach when omitted. */
+  workspaceRoot?: string;
 }
 
 interface LiteBoxExecResult {
@@ -62,6 +135,7 @@ interface LiteBoxExecResult {
   stdout: string;
   stderr: string;
 }
+
 interface LiteBoxInstance {
   exec(
     cmd: string,
@@ -72,18 +146,79 @@ interface LiteBoxInstance {
   copyIn(hostPath: string, containerDest: string, options?: unknown): Promise<void>;
   copyOut(containerSrc: string, hostDest: string, options?: unknown): Promise<void>;
   stop(): Promise<void>;
+  _ensureBox?(): Promise<LiteBoxNativeBox>;
 }
 
-export class LiteBoxSandbox implements SandboxExecutor {
+async function collectOutput(stream: LiteBoxStreamOutput): Promise<string> {
+  let out = "";
+  for (;;) {
+    const next = await stream.next();
+    if (next === null) return out;
+    out += next;
+  }
+}
+
+function readableStreamFromBoxOutput(source: Promise<LiteBoxStreamOutput>): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        const output = await source;
+        for (;;) {
+          const chunk = await output.next();
+          if (chunk === null) break;
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+  });
+}
+
+function wrapNativeBox(box: LiteBoxNativeBox, client: LiteBoxRuntimeClient): LiteBoxInstance {
+  return {
+    async exec(cmd, args, env, options) {
+      const envArray = env ? Object.entries(env).map(([k, v]) => [k, v] as [string, string]) : null;
+      const execution = await box.exec(
+        cmd,
+        args,
+        envArray,
+        false,
+        options?.user ?? null,
+        options?.timeoutSecs ?? null,
+        options?.cwd ?? null,
+      );
+      const [stdout, stderr, result] = await Promise.all([
+        execution.stdout().then(collectOutput),
+        execution.stderr().then(collectOutput),
+        execution.wait(),
+      ]);
+      return { exitCode: result.exitCode, stdout, stderr };
+    },
+    copyIn: (hostPath, containerDest, options) => box.copyIn(hostPath, containerDest, options),
+    copyOut: (containerSrc, hostDest, options) => box.copyOut(containerSrc, hostDest, options),
+    stop: () => client.remove(box.id, true),
+  };
+}
+
+export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOutputMountPort {
   private envVars: Record<string, string> = {};
   private commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
   private volumes: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }> = [];
-  private boxPromise: Promise<LiteBoxInstance> | null = null;
+  private readonly lifecycle: LazySandboxLifecycle<LiteBoxInstance>;
+  private readonly fallbackId: string;
+  private workspaceRoot: string;
+  private workspaceRootResolved: boolean;
   private outputsMount: { tenantId: string; sessionId: string } | null = null;
   private logger: NonNullable<LiteBoxSandboxOptions["logger"]>;
   private tmpRoot: string;
 
   constructor(private opts: LiteBoxSandboxOptions = {}) {
+    this.fallbackId = opts.native?.box.id ?? opts.name ?? randomUUID();
+    this.workspaceRoot = opts.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+    this.workspaceRootResolved = opts.workspaceRoot !== undefined;
     this.logger = opts.logger ?? {
       warn: (msg) => moduleLogger.warn({}, msg),
       log: (msg) => moduleLogger.info(msg),
@@ -94,6 +229,131 @@ export class LiteBoxSandbox implements SandboxExecutor {
       ? join(resolve(opts.scratchRoot), ".openma", `litebox-scratch-${Buffer.from(randomBytes(6)).toString("hex")}`)
       : join(tmpdir(), `oma-litebox-${Buffer.from(randomBytes(6)).toString("hex")}`);
     mkdirSync(this.tmpRoot, { recursive: true });
+    this.lifecycle = new LazySandboxLifecycle<LiteBoxInstance>({
+      name: "LiteBoxSandbox",
+      create: () => (opts.native ? Promise.resolve(wrapNativeBox(opts.native.box, opts.native.client)) : this.createBox()),
+      destroy: (box) => this.stopBox(box),
+      cleanup: async () => {
+        this.outputsMount = null;
+        this.volumes = [];
+        await removeBestEffort(this.tmpRoot, true);
+      },
+    });
+  }
+
+  // ── Runtime Port ─────────────────────────────────────────────────────────
+
+  runtimeHandle(): SandboxRuntimeHandle {
+    return { provider: LITEBOX_PROVIDER, runtimeId: this.fallbackId };
+  }
+
+  runtimeCapabilities(): SandboxRuntimeCapabilities {
+    return {
+      lease: false,
+      suspend: this.opts.native ? ["filesystem"] : [],
+      checkpoint: [],
+    };
+  }
+
+  async status(): Promise<SandboxRuntimeStatus> {
+    if (this.lifecycle.phase === "destroyed" || this.lifecycle.phase === "destroying") return "stopped";
+    if (this.opts.native) {
+      const info = await this.opts.native.box.info();
+      if (info.state.running) return "running";
+      return /stop|exit/iu.test(info.state.status) ? "suspended" : "unknown";
+    }
+    return this.lifecycle.phase === "ready" ? "running" : "unknown";
+  }
+
+  async renewLease(): Promise<void> {
+    if (await this.status() === "stopped") {
+      throw new SandboxGoneError("LiteBox sandbox is stopped");
+    }
+  }
+
+  async suspend({ kind }: { kind: SandboxCheckpointKind }): Promise<SandboxCheckpointHandle> {
+    this.lifecycle.assertNotDestroyed();
+    if (!this.opts.native) {
+      throw new Error("LiteBox SimpleBox runtime does not support suspension");
+    }
+    if (kind !== "filesystem") {
+      throw new Error("LiteBox retained runtime supports filesystem suspension only");
+    }
+    await this.opts.native.box.stop();
+    return {
+      provider: LITEBOX_PROVIDER,
+      checkpointId: this.fallbackId,
+      sourceRuntimeId: this.fallbackId,
+      kind: "filesystem",
+      scope: "runtime",
+    };
+  }
+
+  async resume(checkpoint: SandboxCheckpointHandle): Promise<void> {
+    this.lifecycle.assertNotDestroyed();
+    if (
+      !this.opts.native
+      || checkpoint.provider !== LITEBOX_PROVIDER
+      || checkpoint.scope !== "runtime"
+      || checkpoint.sourceRuntimeId !== this.fallbackId
+    ) {
+      throw new Error("LiteBox runtime can only resume its own retained checkpoint");
+    }
+    await this.opts.native.box.start();
+  }
+
+  async checkpoint(): Promise<SandboxCheckpointHandle> {
+    throw new Error("LiteBox embedded runtime does not support portable workspace checkpoints");
+  }
+
+  // ── Sandbox Port ─────────────────────────────────────────────────────────
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    if (!this.workspaceRootResolved && !this.opts.native) {
+      await this.ensureBox();
+    }
+    return this.workspaceRoot;
+  }
+
+  /** Probe WORKDIR without an explicit cwd (ADR 0016). */
+  async probeWorkspaceRoot(): Promise<string> {
+    const probe = await this.execRaw("pwd", { cwd: null, timeoutMs: 30_000 });
+    if (probe.exitCode !== 0) {
+      throw new Error(`LiteBoxSandbox could not resolve the working directory: ${probe.stderr || probe.stdout}`);
+    }
+    const resolved = workspaceRootFromProbe(probe.stdout);
+    this.workspaceRoot = resolved;
+    this.workspaceRootResolved = true;
+    return resolved;
+  }
+
+  /** Probe WORKDIR and ensure workspace root, `/oma`, outputs, and memory dirs exist and are writable. */
+  async prepareWorkspace(): Promise<string> {
+    const workspaceRoot = await this.probeWorkspaceRoot();
+    const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+    const prep = await this.execRaw(ensureWritableDirsCommand(dirs), { cwd: "/", timeoutMs: 30_000 });
+    if (prep.exitCode !== 0) {
+      throw new Error(`LiteBoxSandbox could not prepare directories: ${prep.stderr || prep.stdout}`);
+    }
+    return workspaceRoot;
+  }
+
+  async execRaw(
+    command: string,
+    options: { stdin?: string; timeoutMs?: number; cwd?: string | null } = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const box = await this.ensureBox();
+    const env = this.buildEnv(command);
+    const timeoutMs = options.timeoutMs ?? this.opts.defaultTimeoutMs ?? 120_000;
+    const wireCommand = options.stdin === undefined
+      ? command
+      : `printf '%s' '${Buffer.from(options.stdin, "utf8").toString("base64")}' | base64 -d | /bin/sh -c '${command.replaceAll("'", "'\\''")}'`;
+    const cwd = options.cwd === null ? undefined : (options.cwd ?? this.workspaceRoot);
+    const r = await box.exec("sh", ["-c", wireCommand], env, {
+      ...(cwd === undefined ? {} : { cwd }),
+      timeoutSecs: Math.max(1, Math.ceil(timeoutMs / 1000)),
+    });
+    return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
@@ -102,7 +362,7 @@ export class LiteBoxSandbox implements SandboxExecutor {
     const timeoutMs = timeout ?? this.opts.defaultTimeoutMs ?? 120_000;
     try {
       const r = await box.exec("sh", ["-c", command], env, {
-        cwd: "/workspace",
+        cwd: this.workspaceRoot,
         timeoutSecs: Math.max(1, Math.ceil(timeoutMs / 1000)),
       });
       const separator = r.stdout.length > 0 && !r.stdout.endsWith("\n") ? "\n" : "";
@@ -123,6 +383,77 @@ export class LiteBoxSandbox implements SandboxExecutor {
     return null;
   }
 
+  async spawnDuplexProcess(spec: SandboxDuplexProcessSpec): Promise<SandboxDuplexProcess> {
+    const box = await this.ensureBox();
+    const nativeBox = this.opts.native?.box ?? (typeof box._ensureBox === "function" ? await box._ensureBox() : undefined);
+    if (nativeBox === undefined) {
+      throw new Error("LiteBoxSandbox.spawnDuplexProcess requires a BoxLite native box with streaming exec");
+    }
+    const mergedEnv: Record<string, string> = this.buildEnv(spec.command);
+    const unset: string[] = [];
+    for (const [key, value] of Object.entries(spec.env ?? {})) {
+      if (!ENV_NAME.test(key)) throw new TypeError(`Invalid environment variable name: ${JSON.stringify(key)}`);
+      if (value === undefined) {
+        delete mergedEnv[key];
+        unset.push(key);
+      } else {
+        mergedEnv[key] = value;
+      }
+    }
+    const command = unset.length > 0 ? "/usr/bin/env" : spec.command;
+    const args = unset.length > 0
+      ? [...unset.flatMap((name) => ["-u", name]), "--", spec.command, ...(spec.args ?? [])]
+      : [...(spec.args ?? [])];
+    const envPairs = Object.entries(mergedEnv).map(([k, v]) => [k, v] as [string, string]);
+    const execution = await nativeBox.exec(
+      command,
+      args,
+      envPairs,
+      false,
+      null,
+      null,
+      spec.cwd ?? this.workspaceRoot,
+    );
+    const stdinHandle = execution.stdin();
+    let requestedSignal: "SIGTERM" | "SIGKILL" | null = null;
+    const exited = execution.wait().then((result) => (
+      requestedSignal !== null
+        ? { code: null, signal: requestedSignal }
+        : { code: result.exitCode, signal: null }
+    ));
+    return {
+      stdin: new WritableStream<Uint8Array>({
+        async write(chunk) {
+          await (await stdinHandle).write(Buffer.from(chunk));
+        },
+        async close() {
+          await (await stdinHandle).close();
+        },
+        async abort() {
+          requestedSignal ??= "SIGKILL";
+          await execution.kill();
+        },
+      }),
+      stdout: readableStreamFromBoxOutput(execution.stdout()),
+      stderr: readableStreamFromBoxOutput(execution.stderr()),
+      exited,
+      async kill(signal = "SIGTERM") {
+        requestedSignal ??= signal;
+        if (signal === "SIGTERM" && execution.signal !== undefined) {
+          await execution.signal(15);
+          return;
+        }
+        await execution.kill();
+      },
+      confirmSandboxGone: async () => (await this.status()) === "stopped",
+    };
+  }
+
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    this.lifecycle.assertNotDestroyed();
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: LITEBOX_PROVIDER, defaultCwd: await this.resolveWorkspaceRoot() });
+  }
+
   async setEnvVars(envVars: Record<string, string>): Promise<void> {
     this.envVars = { ...this.envVars, ...envVars };
   }
@@ -136,7 +467,8 @@ export class LiteBoxSandbox implements SandboxExecutor {
     storeId: string;
     readOnly: boolean;
   }): Promise<void> {
-    if (this.boxPromise) {
+    this.lifecycle.assertNotDestroyed();
+    if (this.lifecycle.phase !== "idle") {
       throw new Error(
         "LiteBoxSandbox.mountMemoryStore: box already created — mounts must " +
         "be configured before the first exec/readFile/writeFile call",
@@ -176,10 +508,11 @@ export class LiteBoxSandbox implements SandboxExecutor {
     tenantId: string;
     sessionId: string;
   }): Promise<void> {
+    this.lifecycle.assertNotDestroyed();
     // The same outputs mounted again (the host mounts them at create, then
     // the storage Port attaches them on open) is already in place.
     if (this.outputsMount?.tenantId === opts.tenantId && this.outputsMount.sessionId === opts.sessionId) return;
-    if (this.boxPromise) {
+    if (this.lifecycle.phase !== "idle") {
       throw new Error(
         "LiteBoxSandbox.mountSessionOutputs: box already created — mounts must " +
         "be configured before the first exec/readFile/writeFile call",
@@ -259,60 +592,86 @@ export class LiteBoxSandbox implements SandboxExecutor {
   }
 
   async destroy(): Promise<void> {
-    if (this.boxPromise) {
-      try {
-        const box = await this.boxPromise;
-        await box.stop();
-      } catch (err) {
-        this.logger.warn(`destroy stop failed: ${(err as Error).message}`);
-      } finally {
-        this.boxPromise = null;
-      }
-    }
-    await removeBestEffort(this.tmpRoot, true);
+    await this.lifecycle.destroy();
   }
 
   // ── helpers ──────────────────────────────────────────────────────────────
 
-  private async ensureBox(): Promise<LiteBoxInstance> {
-    if (this.boxPromise) return this.boxPromise;
-    this.boxPromise = (async () => {
-      type LiteBoxModule = {
-        SimpleBox: new (options: {
-          image?: string;
-          memoryMib?: number;
-          cpus?: number;
-          name?: string;
-          volumes?: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }>;
-          network?: { mode: "enabled" | "disabled"; allowNet?: string[] };
-        }) => LiteBoxInstance;
-      };
-      const mod = (await import(
-        /* @vite-ignore */ "@boxlite-ai/boxlite" as string,
-      ).catch((err) => {
+  private ensureBox(): Promise<LiteBoxInstance> {
+    return this.lifecycle.ensure();
+  }
+
+  private async stopBox(box: LiteBoxInstance): Promise<void> {
+    try {
+      await box.stop();
+    } catch (err) {
+      this.logger.warn(`destroy stop failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async createBox(): Promise<LiteBoxInstance> {
+    type LiteBoxModule = {
+      SimpleBox: new (options: {
+        image?: string;
+        memoryMib?: number;
+        cpus?: number;
+        name?: string;
+        volumes?: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }>;
+        network?: { mode: "enabled" | "disabled"; allowNet?: string[] };
+      }) => LiteBoxInstance;
+    };
+    // Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+    // resolve it and pull the optional SDK into their output.
+    const boxliteSdkPackage = ["@boxlite-ai", "boxlite"].join("/");
+    const mod = (await import(
+      /* @vite-ignore */ boxliteSdkPackage,
+    ).catch((err) => {
+      throw new Error(
+        `LiteBoxSandbox: failed to load '@boxlite-ai/boxlite' — ` +
+        `pnpm add @boxlite-ai/boxlite (cause: ${String(err)})`,
+      );
+    })) as LiteBoxModule;
+    this.logger.log(`creating box (image=${this.opts.image ?? LITEBOX_DEFAULT_IMAGE})`);
+    // The default jailer wraps the VM in bwrap, which cannot mount /proc when
+    // BoxLite itself runs inside a Docker container (unprivileged user ns does
+    // not own the PID ns -> EPERM, "The VM failed to start"). LITEBOX_JAILER=0
+    // opts out of the jailer; the micro-VM kernel boundary remains active.
+    const jailerEnabled = !("0" === process.env.LITEBOX_JAILER || "false" === String(process.env.LITEBOX_JAILER).toLowerCase());
+    const box = new mod.SimpleBox({
+      image: this.opts.image ?? LITEBOX_DEFAULT_IMAGE,
+      memoryMib: this.opts.memoryMib,
+      cpus: this.opts.cpus,
+      name: this.opts.name,
+      volumes: [...this.volumes],
+      network: { mode: "enabled" },
+      ...(jailerEnabled ? {} : { security: { jailerEnabled: false } }),
+    });
+    try {
+      const probe = await box.exec("sh", ["-c", "pwd"]);
+      if (probe.exitCode !== 0) {
         throw new Error(
-          `LiteBoxSandbox: failed to load '@boxlite-ai/boxlite' — ` +
-          `pnpm add @boxlite-ai/boxlite (cause: ${String(err)})`,
-        );
-      })) as LiteBoxModule;
-      this.logger.log(`creating box (image=${this.opts.image ?? "node:22-bookworm"})`);
-      const box = new mod.SimpleBox({
-        image: this.opts.image ?? "node:22-bookworm",
-        memoryMib: this.opts.memoryMib,
-        cpus: this.opts.cpus,
-        name: this.opts.name,
-        volumes: this.volumes,
-        network: { mode: "enabled" },
-      });
-      const workspace = await box.exec("mkdir", ["-p", "/workspace"]);
-      if (workspace.exitCode !== 0) {
-        throw new Error(
-          `LiteBoxSandbox could not initialize /workspace: ${workspace.stderr || workspace.stdout}`,
+          `LiteBoxSandbox could not resolve the working directory: ${probe.stderr || probe.stdout}`,
         );
       }
+      const workspaceRoot = workspaceRootFromProbe(probe.stdout);
+      const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+      const workspace = await box.exec("sh", ["-c", ensureWritableDirsCommand(dirs)], undefined, { cwd: "/" });
+      if (workspace.exitCode !== 0) {
+        throw new Error(
+          `LiteBoxSandbox could not initialize workspace directories: ${workspace.stderr || workspace.stdout}`,
+        );
+      }
+      this.workspaceRoot = workspaceRoot;
+      this.workspaceRootResolved = true;
       return box;
-    })();
-    return this.boxPromise;
+    } catch (err) {
+      try {
+        await box.stop();
+      } catch (stopErr) {
+        this.logger.warn(`create rollback stop failed: ${(stopErr as Error).message}`);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -323,13 +682,17 @@ export class LiteBoxSandbox implements SandboxExecutor {
    */
   private normalise(p: string): string {
     if (p.startsWith("/")) return p;
-    return `/workspace/${p}`;
+    return `${this.workspaceRoot}/${p}`;
   }
 
   private buildEnv(command: string): Record<string, string> {
     const out: Record<string, string> = { ...this.envVars };
+    // Command-scoped secrets must survive shell compound wrapping: the session
+    // repository checkout runs `(git … && git …) || git …` as a single exec, so
+    // match prefixes against the command without its leading shell syntax.
+    const normalized = command.trimStart().replace(/^\(\s*/u, "");
     for (const { prefix, secrets } of this.commandSecrets) {
-      if (command.startsWith(prefix)) Object.assign(out, secrets);
+      if (normalized.startsWith(prefix)) Object.assign(out, secrets);
     }
     return out;
   }
@@ -356,19 +719,3 @@ async function removeBestEffort(path: string, recursive = false): Promise<void> 
     // Scratch cleanup must never mask the sandbox operation's outcome.
   }
 }
-
-// ── Factory (DIP entry point) ───────────────────────────────────────
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (ctx: Parameters<SandboxFactory>[0], env: Parameters<SandboxFactory>[1]) => {
-  return new LiteBoxSandbox({
-    // An Environment-selected catalog image overrides the process default.
-    image: ctx.image?.reference ?? env.SANDBOX_IMAGE,
-    memoryMib: env.LITEBOX_MEMORY_MIB ? Number(env.LITEBOX_MEMORY_MIB) : undefined,
-    cpus: env.LITEBOX_CPUS ? Number(env.LITEBOX_CPUS) : undefined,
-    name: ctx.allocationId === undefined ? `oma-${ctx.sessionId}`
-      : `oma-${createHash("sha256").update(JSON.stringify([ctx.workspaceId, ctx.environmentId, ctx.sessionId, ctx.allocationId])).digest("hex").slice(0, 30)}`,
-    memoryRoot: ctx.memoryRoot,
-    outputsRoot: ctx.outputsRoot,
-    scratchRoot: ctx.workdir,
-  });
-}, { capabilities: { allocationIsolation: true, mountsFixedAtCreate: true } });

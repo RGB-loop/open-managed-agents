@@ -5,6 +5,8 @@
 // forwarder gateway run this one implementation. No plaintext ever leaves
 // VaultSubstitutionSecret (gateway side only).
 
+import { matchesAllowedHost } from "@open-managed-agents/domain/networking";
+
 export type HostPattern = string;
 
 /** Same shape as @open-managed-agents/sandbox `Substitution`: no plaintext. */
@@ -57,9 +59,7 @@ export function normalizeHost(host: string): string {
 /** CMA host patterns: exact, or `*.example.com` (subdomains, not the apex); `*` = any. */
 export function hostMatches(pattern: HostPattern, host: string): boolean {
   if (pattern === "*") return true;
-  const target = normalizeHost(host);
-  if (pattern.startsWith("*.")) return target.endsWith(`.${normalizeHost(pattern.slice(2))}`);
-  return normalizeHost(pattern) === target;
+  return matchesAllowedHost(host, pattern);
 }
 
 export const substitutesOnHost = (secret: VaultSubstitutionSecret, host: string): boolean =>
@@ -87,6 +87,30 @@ export function vaultSandboxCredentialIds(records: readonly VaultCredentialRecor
     .filter(({ credential }) => credential.archivedAt === null
       && (credential.auth.type === "environment_variable" || credential.auth.type === "cap_cli"))
     .map(({ credential }) => credential.id);
+}
+
+/** Env var names claimed by active `environment_variable` (`secretName`) and
+ * `cap_cli` (`bootstrap.env` keys) credentials. Used at Session create/update
+ * to reject collisions with Environment plain `env`. */
+export function vaultSandboxEnvNames(
+  records: readonly VaultCredentialRecord[],
+  specs: VaultCliSpecs,
+): string[] {
+  const names = new Set<string>();
+  for (const { credential } of records) {
+    if (credential.archivedAt !== null) continue;
+    if (credential.auth.type === "environment_variable") {
+      const auth = credential.auth as EnvironmentVariableAuth;
+      if (auth.secretName) names.add(auth.secretName);
+    } else if (credential.auth.type === "cap_cli") {
+      const auth = credential.auth as CapCliAuth;
+      const spec = specs.byCliId(auth.cliId);
+      for (const envName of Object.keys(spec?.bootstrap?.env ?? {})) {
+        names.add(envName);
+      }
+    }
+  }
+  return [...names].sort();
 }
 
 /** `environment_variable` and `cap_cli` credentials of a Session's Vaults
@@ -221,14 +245,22 @@ export function substituteVaultPlaceholders(input: {
 }
 
 /** Rule 3: an echoing upstream must not hand the real value back to the
- * sandbox. Headers only; response bodies stream through unchanged. */
-export function scrubVaultValues(headers: Headers, secrets: readonly VaultSubstitutionSecret[]): Headers {
+ * sandbox. Headers only; response bodies stream through unchanged.
+ * `extraSecrets` covers tokens injected without a placeholder entry (e.g.
+ * `az`, `mcp_oauth`, `static_bearer`, or a newly rotated 401-retry token). */
+export function scrubVaultValues(
+  headers: Headers,
+  secrets: readonly VaultSubstitutionSecret[],
+  extraSecrets: readonly string[] = [],
+): Headers {
   const out = new Headers(headers);
   const known = secrets.filter((secret): secret is VaultSubstitutionSecret & { value: string } => secret.value !== null && secret.value.length >= 8);
-  if (known.length === 0) return out;
+  const extras = [...new Set(extraSecrets.filter((value) => value.length >= 8))];
+  if (known.length === 0 && extras.length === 0) return out;
   headers.forEach((value, name) => {
     let next = value;
     for (const secret of known) next = next.replaceAll(secret.value, secret.substitution.placeholder);
+    for (const secret of extras) next = next.replaceAll(secret, "[redacted]");
     if (next !== value) out.set(name, next);
   });
   return out;

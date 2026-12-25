@@ -36,6 +36,7 @@ import {
   nodeManagedMemoryStoreName,
 } from "./node-managed-memory-stores.js";
 import {
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
   resolveAppendablePrompts, type SkillMountDescriptor, resolveSkillAssemblyConfig,
   skillMountsShouldFetchBodies,
 } from "@open-managed-agents/agent-harness";
@@ -125,6 +126,10 @@ export interface NodeManagedSessionInputPreparerDependencies {
   memoryStores: NodeManagedMemoryStoreMode;
   /** Shared OSS collection uses provider-local outputs, not a FUSE mount. */
   sharedOutputs?: boolean;
+  /** Node's local output collector owns persistence when no shared provider
+   * output backend is configured. The sandbox only needs the standard output
+   * directory and the collector reads it at turn end. */
+  localOutputs?: boolean;
 }
 
 /** How Memory Stores reach the sandbox, decided once from the composed
@@ -137,12 +142,12 @@ export type NodeManagedMemoryStoreMode =
    * Memory Store file sync. */
   | { mode: "file_sync"; memories: MemoriesApplicationPort };
 
-/** The Memory Store mode for a composed sandbox factory. Native mounts are
- * opt-in at factory level; there is no runtime switch and no fallback. */
+/** The Memory Store mode for a composed sandbox adapter. Native mounts are
+ * opt-in at adapter level; there is no runtime switch and no fallback. */
 export function nodeManagedMemoryStoreModeName(
-  factory: { capabilities?: { nativeMemoryStoreMount?: boolean } },
+  adapter?: { nativeMemoryStoreMount?: boolean; capabilities?: { nativeMemoryStoreMount?: boolean } },
 ): NodeManagedMemoryStoreMode["mode"] {
-  return factory.capabilities?.nativeMemoryStoreMount === true ? "native" : "file_sync";
+  return (adapter?.nativeMemoryStoreMount ?? adapter?.capabilities?.nativeMemoryStoreMount) === true ? "native" : "file_sync";
 }
 
 /** Host-materialized root of one custom Skill version; {@link
@@ -294,10 +299,34 @@ function safeArchivePath(value: string): string {
 // A private runtime property survives recovery/execution-guard proxies, unlike
 // a WeakMap indexed by wrapper identity. It is never serialized or public API.
 const materializedSkillFacts = Symbol("node-managed-materialized-skill-facts");
+export function tryPreparedNodeManagedSkillFacts(
+  sandbox: SandboxExecutor,
+): readonly SessionSkillResourceFact[] | undefined {
+  return Reflect.get(sandbox, materializedSkillFacts) as readonly SessionSkillResourceFact[] | undefined;
+}
 export function preparedNodeManagedSkillFacts(sandbox: SandboxExecutor): readonly SessionSkillResourceFact[] {
-  const facts = Reflect.get(sandbox, materializedSkillFacts) as readonly SessionSkillResourceFact[] | undefined;
+  const facts = tryPreparedNodeManagedSkillFacts(sandbox);
   if (facts === undefined) throw new Error("Managed Session Skill facts are unavailable before input preparation");
   return facts;
+}
+/** Skill facts for a turn: prefer materialized facts once prepared, otherwise
+ * derive from configuration so first-turn cold start never blocks on the sandbox. */
+export async function resolveNodeManagedTurnSkillFacts(
+  session: Session,
+  sandbox: SandboxExecutor,
+  skillVersions: SkillVersionSource,
+): Promise<readonly SessionSkillResourceFact[]> {
+  return tryPreparedNodeManagedSkillFacts(sandbox)
+    ?? await resolveNodeManagedSkillFacts(session, skillVersions);
+}
+/** Avoid probing `resolveWorkspaceRoot()` while background sandbox provisioning is still pending. */
+export function nodeManagedGuidanceSandbox(
+  sandbox: SandboxExecutor,
+): Pick<SandboxExecutor, "resolveWorkspaceRoot"> {
+  const pending = (sandbox as { [DISPATCHER_WORKSPACE_ROOT_UNKNOWN]?: boolean })[
+    DISPATCHER_WORKSPACE_ROOT_UNKNOWN
+  ] === true;
+  return pending ? {} : sandbox;
 }
 
 /** Materializes the immutable inputs needed by the in-process Node harness.
@@ -317,21 +346,25 @@ export class NodeManagedSessionInputPreparer {
    * attaches on every open (design §0.1 step 3). */
   async prepareStorage(input: PrepareNodeManagedSessionInputs): Promise<void> {
     if (!this.dependencies.sharedOutputs) {
-      if (!supportsSessionOutputMount(input.sandbox)) {
+      if (supportsSessionOutputMount(input.sandbox)) {
+        await input.sandbox.mountSessionOutputs({
+          tenantId: input.workspaceId,
+          sessionId: input.session.id,
+        });
+      } else if (!this.dependencies.localOutputs) {
         throw new Error(
           "Managed Session runtime requires durable session outputs, but the selected sandbox does not provide them",
         );
       }
-      await input.sandbox.mountSessionOutputs({
-        tenantId: input.workspaceId,
-        sessionId: input.session.id,
-      });
     }
     await input.sandbox.setEnvVars?.(sessionResourceEnvironment({ memoryStores: [], outputs: { path: SESSION_OUTPUTS_PATH } }));
 
     await this.prepareMemoryStores(input);
 
-    if (this.dependencies.sharedOutputs) {
+    // Shared outputs and provider-local outputs (a sandbox without a native
+    // output mount, collected by the Node-local collector) both need the
+    // directory to exist before the turn-end enumeration lists it.
+    if (this.dependencies.sharedOutputs || !supportsSessionOutputMount(input.sandbox)) {
       const command = `mkdir -p ${SESSION_OUTPUTS_PATH}`;
       assertCommandSucceeded(command, await input.sandbox.exec(command, 30_000));
     }

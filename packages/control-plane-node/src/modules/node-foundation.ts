@@ -22,7 +22,6 @@ import { createNodeTracer, type NodeTracerHandle } from "@open-managed-agents/ob
 import { setRootLogger, type Logger } from "@open-managed-agents/observability";
 import { SqlAgentStore } from "@open-managed-agents/agent-store-sql";
 import { createSqliteMemoryStoreService, SqlMemoryRepo } from "@open-managed-agents/memory-store";
-import { createSqliteDreamService } from "@open-managed-agents/dreams-store";
 import type { BlobStore } from "@open-managed-agents/blob-store";
 import { createSqliteVaultService } from "@open-managed-agents/vaults-store";
 import { createSqliteCredentialService } from "@open-managed-agents/credentials-store";
@@ -58,11 +57,13 @@ import { startMemoryBlobWatcher } from "../lib/memory-blob-watcher.js";
 
 import { startNodeMemoryQueue } from "../lib/node-memory-queue.js";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import type { NodeSessionSandboxOptions } from "../lib/node-session-sandbox.js";
+import { SESSION_OUTPUTS_PATH } from "@open-managed-agents/runtime-resource-contract";
+import { sandboxIdlePauseMs } from "../lib/node-session-sandbox.js";
 
 import type { EventStreamHub } from "../lib/event-stream-hub";
 import { NodeHarnessRuntime } from "../lib/node-harness-runtime";
+import { createLegacySqlToolDispatcher } from "../lib/node-managed-tool-worker.js";
+import { SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapters-sql";
 import { SessionRegistry } from "../registry.js";
 
 import { redactNodeConfig } from "../config.js";
@@ -80,7 +81,6 @@ export async function createNodeFoundation(
 ) {
   const { config } = components;
   const { processMode } = config;
-  const sandboxEnvironment = config.sandbox.environment;
   const ownsLongLivedProcesses = processMode === "standalone";
 
   const toMarkdownProvider = nodeToMarkdown();
@@ -119,7 +119,7 @@ export async function createNodeFoundation(
   const { database } = components;
   const { sql, dialect, drizzle: drizzleDb, description: backendDescription } = database;
   if (database.stop) disposables.add("database", () => database.stop!());
-  const managedAgentsPersistence = new SqlAgentPersistence(sql);
+  const managedAgentsPersistence = components.stores?.agents ?? new SqlAgentPersistence(sql);
 
   // Integrations subsystem boot is gated on PLATFORM_ROOT_SECRET (used to
   // encrypt OAuth tokens etc.). Tables are part of the consolidated baseline
@@ -171,23 +171,6 @@ export async function createNodeFoundation(
   const memoryService = createSqliteMemoryStoreService({
     db: drizzleDb,
     blobs: memoryBlobs,
-  });
-  const dreamsService = createSqliteDreamService({
-    client: sql,
-    verifyMemoryStoreExists: async (tenantId, storeId) => {
-      const row = await sql
-        .prepare("SELECT 1 FROM memory_stores WHERE id = ? AND tenant_id = ?")
-        .bind(storeId, tenantId)
-        .first();
-      return !!row;
-    },
-    verifySessionExists: async (tenantId, sessionId) => {
-      const row = await sql
-        .prepare("SELECT 1 FROM sessions WHERE id = ? AND tenant_id = ?")
-        .bind(sessionId, tenantId)
-        .first();
-      return !!row;
-    },
   });
   const memoryRepo = new SqlMemoryRepo(drizzleDb);
   // Memory blob watcher — wires chokidar fs events through
@@ -270,39 +253,59 @@ export async function createNodeFoundation(
   const realtimeDescription = components.realtime.description;
   if (components.realtime.stop) disposables.add("realtime_hub", () => components.realtime.stop!());
 
-  // ─── Sandbox factory ────────────────────────────────────────────────────
+  // ─── Sandbox adapter (Sandbox SDK v2) ──────────────────────────────────
 
-  /** The factory context of a Session sandbox: the same one the factory and
-   * a v1 provider (resume / restore by handle) are called with. */
-  function sandboxFactoryContext(
-    sessionId: string,
-    workdir: string,
-    scope: Pick<
-      import("@open-managed-agents/sandbox").SandboxFactoryContext,
-      "environmentId" | "workspaceId" | "image" | "allocationId"
-    > = {},
-  ): import("@open-managed-agents/sandbox").SandboxFactoryContext {
-    return { ...scope, sessionId, workdir, memoryRoot: memoryBlobLocalDir ?? "", outputsRoot };
+  const sessionSandboxAdapter = components.sessionSandboxAdapter;
+  if (ownsLongLivedProcesses && sessionSandboxAdapter === undefined) {
+    throw new TypeError(
+      "Node control plane requires components.sessionSandboxAdapter (Sandbox SDK v2)",
+    );
   }
 
   async function buildSandbox(
     sessionId: string,
-    workdir: string,
-    scope: Parameters<typeof sandboxFactoryContext>[2] = {},
   ): Promise<import("@open-managed-agents/sandbox").SandboxExecutor> {
-    return components.sandbox(sandboxFactoryContext(sessionId, workdir, scope), sandboxEnvironment);
+    if (sessionSandboxAdapter === undefined) {
+      throw new Error(
+        "Node control plane has no sessionSandboxAdapter configured (serverless mode hands sessions to an Environment Worker)",
+      );
+    }
+    const scope = {
+      workspaceId: "default",
+      environmentId: "env_legacy_session",
+      sessionId,
+      workId: `legacy_session_${sessionId}`,
+    };
+    const acquired = await sessionSandboxAdapter.adapter.lifecycle.acquire({
+      scope,
+      plan: {
+        from: { image: sessionSandboxAdapter.image(undefined) },
+        egress: null,
+        stores: [],
+        outputs: { bindingId: `outputs_${sessionId}`, mountPath: SESSION_OUTPUTS_PATH },
+        idleMs: sandboxIdlePauseMs(config.sandbox.environment.SANDBOX_IDLE_PAUSE_MS),
+        labels: { workspaceId: "default", sessionId },
+      },
+      signal: new AbortController().signal,
+    });
+    if (acquired === "gone") {
+      throw new Error(`Sandbox SDK v2 adapter "${sessionSandboxAdapter.adapter.name}" returned "gone" on acquire`);
+    }
+    const { runtime, handle } = acquired;
+    let released = false;
+    const release = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      await sessionSandboxAdapter.adapter.lifecycle.release({ scope, handle });
+    };
+    return new Proxy(runtime, {
+      get(target, prop) {
+        if (prop === "destroy") return release;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
   }
-
-  /** The deployment's v1 provider (when its module exports one) with the
-   * factory context and env it is called with: Session sandboxes are found
-   * again by handle through it (design §0.0b A.8). */
-  const sessionSandboxProvider: NodeSessionSandboxOptions["provider"] = components.sessionSandboxProvider === undefined ? undefined : {
-    ...components.sessionSandboxProvider,
-    context: ({ workspaceId, session, environment }) => sandboxFactoryContext(
-      session.id, join(config.paths.sandboxWorkdir, session.id), { workspaceId, environmentId: environment.id },
-    ),
-    env: sandboxEnvironment,
-  };
 
   // ─── Session registry ───────────────────────────────────────────────────
 
@@ -415,6 +418,7 @@ export async function createNodeFoundation(
     buildTools: async (agent, sandbox, tenantId, sessionId) => {
       assertRuntimeAgentSnapshot(agent);
       const creds = await resolveNodeModelCreds(tenantId, agent.model);
+      const mainModel = await buildNodeLanguageModel(tenantId, agent.model);
       return buildTools(agent, sandbox, {
         ANTHROPIC_API_KEY: creds.apiKey,
         ANTHROPIC_BASE_URL: creds.baseURL,
@@ -422,6 +426,9 @@ export async function createNodeFoundation(
         tenantId,
         sessionId,
         mcpBinding: legacySessionMcpProxy,
+        mainModel,
+        mainModelInfo: { model_id: typeof agent.model === "string" ? agent.model : agent.model.id },
+        mainProviderOptions: typeof agent.model === "string" ? undefined : agent.model.provider_options,
       });
     },
     buildHarness: (agent) => {
@@ -457,28 +464,37 @@ export async function createNodeFoundation(
             ? undefined
             : input.agent.model.speed === "fast" ? "fast" : "standard",
       });
+      const legacyToolRequestStore = new SqlToolRequestStore(sql, { dialect });
+      const feishuTools = await resolveFeishuAgentTools(input.sessionId);
+      const mergedTools = {
+        ...(input.tools as Record<string, unknown>),
+        ...feishuTools,
+      } as HarnessContext["tools"];
+      const legacyToolDispatch = createLegacySqlToolDispatcher({
+        store: legacyToolRequestStore,
+        workspaceId: input.tenantId,
+        sessionId: input.sessionId,
+        workerId: `${config.execution.ownerId}:legacy-tool-worker`,
+        getTools: () => mergedTools as Record<string, unknown>,
+      });
+      disposables.add(`legacy_tool_dispatch:${input.sessionId}`, () => {
+        legacyToolDispatch.stop();
+      });
       const runtime = new NodeHarnessRuntime({
         sessionId: input.sessionId,
         log: input.eventLog,
         hub,
         sandbox: input.sandbox,
         usageLedger: input.usageLedger,
+        toolDispatcher: legacyToolDispatch.dispatcher,
       });
       await runtime.refreshHistory();
       const rawSystemPrompt = input.agent.system ?? "";
-      // Feishu-backed sessions get two live tools (mcp__feishu__im_message_send,
-      // mcp__feishu__im_chat_read) wired straight to FeishuApiClient. Non-Feishu
-      // sessions resolve to {} (a safe no-op spread). Token handling lives inside
-      // FeishuApiClient — see lib/feishu-agent-tools.ts.
-      const feishuTools = await resolveFeishuAgentTools(input.sessionId);
       return {
         agent: input.agent,
         userMessage: input.userMessage,
         session_id: input.sessionId,
-        tools: {
-          ...(input.tools as Record<string, unknown>),
-          ...feishuTools,
-        } as HarnessContext["tools"],
+        tools: mergedTools,
         model: input.model,
         pi,
         systemPrompt: composeSystemPrompt(rawSystemPrompt),
@@ -524,7 +540,6 @@ export async function createNodeFoundation(
     memoryBlobs,
     memoryBlobDescription,
     memoryService,
-    dreamsService,
     outputsRoot,
     sessionOutputs,
     sharedSessionOutputs,
@@ -533,8 +548,6 @@ export async function createNodeFoundation(
     newEventLog,
     hub,
     realtimeDescription,
-    buildSandbox,
-    sessionSandboxProvider,
     resolveNodeModelCreds,
     resolveDreamModelCredentials,
     buildNodeLanguageModel,

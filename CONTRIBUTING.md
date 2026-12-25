@@ -200,6 +200,28 @@ After release, open separate downstream bump PRs that use the released version a
 - Before merge, run a live certification test against a real service. Keep it opt-in and disabled by default; see #364's `test:certification`. Record the service and version in the PR's verification evidence.
 - Do not claim support in blogs, docs, or the README before live verification.
 
+### Harness primitive completeness (mandatory merge gate)
+
+A sandbox provider registered in `apps/main-node/src/sandbox-provider.ts` (`SANDBOX_PROVIDER_PATHS`) or packaged under `packages/sandbox-adapter-*` must **not** be merged half-wired. Do not declare a provider "integrated" when it only passes `DefaultHarness` shell/file tools while silently dropping ACP harnesses, managed workers, or Sandbox SDK v2 lifecycle composition.
+
+**Sandbox SDK v2 (`./v2` `SandboxAdapterPort`) is the sole provider interface.** Legacy v1 `sandboxFactory` and `sandboxProvider` (`SandboxProviderPort`) exports are retired and rejected by the gate — Node composes every provider directly through `sessionSandboxAdapter`.
+
+Every sandbox provider adapter must implement and wire the pure-v2 harness primitive surface before merge, using explicit v2 degradation wherever the vendor platform lacks an optional capability:
+
+| Primitive | Contract | Best-effort degradation / reusable helper |
+|---|---|---|
+| Base compute & binary files | `SandboxPort` (`exec`, `readFile`, `readFileBytes`, `writeFile`, `writeFileBytes`, `setEnvVars`, `registerCommandSecrets`, `startProcess`, `resolveWorkspaceRoot`, `destroy`) + `SandboxRuntimePort` returned by v2 `lifecycle.acquire` / `attach` / `resume` | Required by `DefaultHarness` tools and session input staging |
+| 3-pipe duplex stdio | `SandboxDuplexProcessPort` (`spawnDuplexProcess` — clean `stdin`/`stdout`/`stderr`, no PTY mangling) | Required by **all** ACP harnesses (`claude-code`, `codex`, `pi`, `kimi`, `opencode`) via `SandboxSpawner` |
+| Pure-env managed launch | `SandboxManagedProcessPort` (`startManagedProcess` — argv launch without shell, replacement env) | Required by Environment Work workers. If the vendor API has no dedicated clean-env launcher, implement it in one line via `startManagedProcessViaDuplex(this, spec)` from `@open-managed-agents/sandbox-port-kit` |
+| Sandbox SDK v2 adapter | `SandboxAdapterPort` (`./v2` export wired in `apps/main-node/src/components.ts` `createSessionSandboxAdapter`) | Degrade unsupported vendor capabilities explicitly inside v2: return `{ kind: "self" }` from `pause` / `checkpoint` if native pause/snapshot is absent; omit optional `snapshotEnvironment` / `deleteEnvironmentSnapshot` if environment snapshots are unsupported; use `createSandboxPorts` from `@open-managed-agents/sandbox-port-kit` when native egress proxy or object storage mounts are unavailable |
+| Conformance & live gate | Entry in `packages/managed-runtime-host/src/provider-conformance.ts` + live certification/integration test run against the real provider | Prevents silent drift between `SANDBOX_PROVIDER_PATHS`, host conformance profiles, and live behavior |
+
+**Enforcement (`scripts/check-sandbox-provider-primitives.mjs`, run by `pnpm run test:architecture`):**
+
+- Every provider registered in `SANDBOX_PROVIDER_PATHS` is checked unconditionally against the pure-v2 surface above (`v2Adapter`, `duplexProcess`, `managedProcess`, `conformance`, `liveTest`) with **zero exceptions**.
+- **No legacy v1 exports**: exporting `sandboxFactory` or `sandboxProvider` fails the gate.
+- **Explicit degradation over omission**: if a vendor genuinely cannot support pause, checkpoint, environment snapshots, native egress, or native storage mounts, satisfy the v2 contract's explicit degradation semantics (`{ kind: "self" }`, omitting optional `snapshotEnvironment`, port-kit fallbacks) rather than omitting the `./v2` adapter or silently failing at runtime. Omitting `spawnDuplexProcess` or `startManagedProcess` on a provider is not permitted unless explicitly approved in an ADR.
+
 ## Release
 
 Follow the repository's actual workflow. The organization uses two approaches.
@@ -231,6 +253,8 @@ Handle dependency advisories in separate fixes (for example Backchat's `chore: p
 ## This repository: open-managed-agents
 
 `docs/github-pr-flow.md` describes how product agents attach GitHub repositories and open PRs; it is not this contribution guide. `apps/main-node/Dockerfile` exposes port `8787`.
+
+Runtime parity contract: Cloudflare (`apps/agent`) and Node (`packages/control-plane-node`) share one canonical tool-result contract, error/exception classifier, and `HarnessRuntime.broadcast` writeback port in `packages/session-runtime-contract/src/tool-result.ts`. Only Triggers and Storage Adapters may differ between hosts; do not add host-local `agent.tool_result` / `agent.mcp_tool_result` builders. See [docs/tool-result-contract.md](docs/tool-result-contract.md) (#412 / #413).
 
 Use the Node version in `.node-version` (24.18.0 in the source guide, with `engines.node` set to `24.x`) and the root `package.json`'s `packageManager` (then `pnpm@11.0.8`). Use Corepack and install with `--frozen-lockfile`, as CI does.
 

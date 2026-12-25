@@ -9,62 +9,30 @@
  * storage/binding adapters below.
  */
 
-/** Typed rejection mapped by the HTTP layer to 429 / 402 / 400. */
-export type SessionCreateAdmissionRejection =
-  | { type: "rate_limited"; message: string; reason?: "daily_quota" }
-  | { type: "payment_required"; message: string; balanceCents: number }
-  | { type: "invalid_request"; message: string };
+import type {
+  SessionCreateAdmissionDecision,
+  SessionCreateAdmissionInput,
+  SessionCreateAdmissionLogger,
+  SessionCreateAdmissionPort,
+  SessionCreateDailyCounterPort,
+  SessionCreateRateLimiterPort,
+  SessionUsageMeterPort,
+  SessionVaultAdmissionInput,
+} from "@open-managed-agents/managed-agents-ports/sessions/admission";
+import { validateEnvironmentVaultEnvConflicts } from "@open-managed-agents/domain/env-vars";
 
-export type SessionCreateAdmissionDecision =
-  | { type: "admitted" }
-  | SessionCreateAdmissionRejection;
-
-export interface SessionCreateAdmissionInput {
-  workspaceId: string;
-  agentId: string;
-  environmentId: string;
-  /**
-   * True when the Session runs on user-owned compute (self-hosted Environment,
-   * local runtime, or an Agent bound to a local daemon). The usage meter is
-   * skipped for these, matching the legacy `isLocalRuntime` behavior.
-   */
-  isLocalRuntime: boolean;
-  /** The Session's `vault_ids` (absent = none). */
-  vaultIds?: readonly string[];
-}
-
-/** Inbound port consumed by the Sessions application service. */
-export interface SessionCreateAdmissionPort {
-  admit(input: SessionCreateAdmissionInput): Promise<SessionCreateAdmissionDecision>;
-}
-
-/** Short-window rate limiter adapter (e.g. CF Rate Limiting binding). */
-export interface SessionCreateRateLimiterPort {
-  /** Returns true when this create must be rejected. */
-  exceeded(input: { workspaceId: string }): Promise<boolean>;
-}
-
-/** Daily create counter adapter (e.g. KV). */
-export interface SessionCreateDailyCounterPort {
-  /** Daily cap; `<= 0` disables the cap. */
-  cap(): number;
-  get(input: { workspaceId: string; day: string }): Promise<number>;
-  increment(input: { workspaceId: string; day: string; next: number }): Promise<void>;
-}
-
-/** Usage/billing meter adapter (e.g. CF USAGE_METER service binding). */
-export interface SessionUsageMeterPort {
-  canStartSandbox(input: { workspaceId: string; agentId: string }): Promise<{
-    ok: boolean;
-    reason?: string;
-    balanceCents?: number;
-  }>;
-}
-
-export interface SessionCreateAdmissionLogger {
-  warn(message: string, fields: Record<string, unknown>): void;
-  error(message: string, fields: Record<string, unknown>): void;
-}
+export {
+  admitAllSessionCreates,
+  type SessionCreateAdmissionDecision,
+  type SessionCreateAdmissionInput,
+  type SessionCreateAdmissionLogger,
+  type SessionCreateAdmissionPort,
+  type SessionCreateAdmissionRejection,
+  type SessionCreateDailyCounterPort,
+  type SessionCreateRateLimiterPort,
+  type SessionUsageMeterPort,
+  type SessionVaultAdmissionInput,
+} from "@open-managed-agents/managed-agents-ports/sessions/admission";
 
 export interface SessionCreateAdmissionServiceDependencies {
   rateLimiter?: SessionCreateRateLimiterPort;
@@ -156,6 +124,10 @@ export class SessionCreateAdmissionService implements SessionCreateAdmissionPort
  * that cannot substitute (no forwarder gateway, no vendor substitution)
  * rejects such Sessions with 400; it never falls back to plaintext. Only
  * cloud placement: a self-hosted / local runtime brings its own egress.
+ *
+ * Also rejects Sessions whose Environment plain `env` collides with any
+ * attached Vault `environment_variable` `secret_name` or `cap_cli` bootstrap
+ * env var name (on both create and `vault_ids` update).
  */
 export class SandboxCredentialAdmission implements SessionCreateAdmissionPort {
   constructor(
@@ -165,12 +137,15 @@ export class SandboxCredentialAdmission implements SessionCreateAdmissionPort {
       substitutes(): boolean;
       /** Credential ids in these Vaults that need substitution. */
       credentialIds(input: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
+      /** Env var names claimed by attached Vault `environment_variable` / `cap_cli` credentials. */
+      envNames?(input: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
     },
   ) {}
 
-  async admit(input: SessionCreateAdmissionInput): Promise<SessionCreateAdmissionDecision> {
-    const vaultIds = input.vaultIds ?? [];
-    if (vaultIds.length > 0 && !input.isLocalRuntime && !this.sandbox.substitutes()) {
+  private async checkVaults(input: SessionVaultAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    const vaultIds = input.vaultIds;
+    if (vaultIds.length === 0) return { type: "admitted" };
+    if (!input.isLocalRuntime && !this.sandbox.substitutes()) {
       const ids = await this.sandbox.credentialIds({ workspaceId: input.workspaceId, vaultIds });
       if (ids.length > 0) {
         return {
@@ -179,11 +154,40 @@ export class SandboxCredentialAdmission implements SessionCreateAdmissionPort {
         };
       }
     }
+    if (
+      this.sandbox.envNames !== undefined
+      && input.environmentPlainEnv !== undefined
+      && Object.keys(input.environmentPlainEnv).length > 0
+    ) {
+      const vaultNames = await this.sandbox.envNames({ workspaceId: input.workspaceId, vaultIds });
+      const conflict = validateEnvironmentVaultEnvConflicts(input.environmentPlainEnv, vaultNames);
+      if (conflict !== null) {
+        return { type: "invalid_request", message: conflict };
+      }
+    }
+    return { type: "admitted" };
+  }
+
+  async admit(input: SessionCreateAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    const vaultDecision = await this.checkVaults({
+      workspaceId: input.workspaceId,
+      environmentId: input.environmentId,
+      isLocalRuntime: input.isLocalRuntime,
+      vaultIds: input.vaultIds ?? [],
+      ...(input.environmentPlainEnv !== undefined && {
+        environmentPlainEnv: input.environmentPlainEnv,
+      }),
+    });
+    if (vaultDecision.type !== "admitted") return vaultDecision;
     return this.next.admit(input);
   }
-}
 
-/** Admission with no adapters configured (self-hosted Node default). */
-export const admitAllSessionCreates: SessionCreateAdmissionPort = {
-  admit: async () => ({ type: "admitted" }),
-};
+  async admitVaultUpdate(input: SessionVaultAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    const vaultDecision = await this.checkVaults(input);
+    if (vaultDecision.type !== "admitted") return vaultDecision;
+    if (this.next.admitVaultUpdate !== undefined) {
+      return this.next.admitVaultUpdate(input);
+    }
+    return { type: "admitted" };
+  }
+}

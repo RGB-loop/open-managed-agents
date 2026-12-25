@@ -27,6 +27,14 @@ describe("loadNodeConfig", () => {
     expect(config.blobs.memory).toEqual({ kind: "localfs", dir: "./data/memory-blobs" });
     expect(config.blobs.files).toEqual({ kind: "localfs", dir: "./data/files-blobs" });
     expect(config.memoryQueue).toBe("auto");
+    expect(config.sessionWakeupQueue).toEqual({
+      mode: "auto",
+      reconcileIntervalMs: 15_000,
+      reconcileBatchSize: 50,
+      sqlPollIntervalMs: 250,
+      visibilityTimeoutMs: 60_000,
+      maxRetries: 5,
+    });
     expect(config.realtime).toEqual({ mode: "memory", pollIntervalMs: 300 });
     expect(config.execution.concurrency).toBe(8);
     expect(config.workspace).toEqual({ strategy: "ephemeral", checkpointIntervalMs: 60_000, sandboxLeaseTtlMs: 1_800_000 });
@@ -137,6 +145,9 @@ describe("loadNodeConfig", () => {
     expect(config.memoryQueue).toBe("disabled");
     expect(config.dreamCurator).toBe("dedup");
     expect(config.execution).toEqual({ concurrency: 3, ownerId: "replica-a", leaseTtlMs: 90_000, progressTimeoutMs: 90_000 });
+    expect(loadNodeConfig({ ...minimal, OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS: "30000" }).execution.reconcileIntervalMs).toBe(30_000);
+    expect(() => loadNodeConfig({ ...minimal, OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS: "500" }))
+      .toThrow(/OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS/);
     expect(config.email).toEqual({ host: "smtp", port: 465, secure: true, user: "u", pass: "p", fromAddress: "noreply@x" });
     expect(config.http.gatewayOrigin).toBe("https://gw");
     expect(config.http.publicBaseUrl).toBe("https://pub");
@@ -183,6 +194,84 @@ describe("loadNodeConfig", () => {
   it("keeps the serverless-mode requirements", () => {
     expect(() => loadNodeConfig({ ...minimal, OPENMA_PROCESS_MODE: "serverless", DATABASE_URL: "mysql://u:p@h/db" }))
       .toThrow(/DATABASE_URL must be PostgreSQL in serverless mode/);
+  });
+
+  it("parses and validates SESSION_WAKEUP_QUEUE settings", () => {
+    const custom = loadNodeConfig({
+      ...minimal,
+      SESSION_WAKEUP_QUEUE: "sql",
+      SESSION_WAKEUP_RECONCILE_INTERVAL_MS: "5000",
+      SESSION_WAKEUP_RECONCILE_BATCH_SIZE: "25",
+      SESSION_WAKEUP_SQL_POLL_INTERVAL_MS: "100",
+      SESSION_WAKEUP_VISIBILITY_TIMEOUT_MS: "30000",
+      SESSION_WAKEUP_MAX_RETRIES: "3",
+    });
+    expect(custom.sessionWakeupQueue).toEqual({
+      mode: "sql",
+      reconcileIntervalMs: 5_000,
+      reconcileBatchSize: 25,
+      sqlPollIntervalMs: 100,
+      visibilityTimeoutMs: 30_000,
+      maxRetries: 3,
+    });
+    expect(loadNodeConfig({ ...minimal, SESSION_WAKEUP_QUEUE: "external" }).sessionWakeupQueue?.mode).toBe("external");
+    expect(loadNodeConfig({ ...minimal, SESSION_WAKEUP_QUEUE: "poll" }).sessionWakeupQueue?.mode).toBe("poll");
+    expect(() => loadNodeConfig({ ...minimal, SESSION_WAKEUP_QUEUE: "kafka" }))
+      .toThrow(/SESSION_WAKEUP_QUEUE must be/);
+    expect(() => loadNodeConfig({ ...minimal, SESSION_WAKEUP_RECONCILE_INTERVAL_MS: "50" }))
+      .toThrow(/SESSION_WAKEUP_RECONCILE_INTERVAL_MS/);
+    expect(() => loadNodeConfig({ ...minimal, SESSION_WAKEUP_RECONCILE_BATCH_SIZE: "0" }))
+      .toThrow(/SESSION_WAKEUP_RECONCILE_BATCH_SIZE/);
+  });
+
+  it("parses OMA_VIRTUAL_UNIT_PRICES, OMA_WORKSPACE_QUOTA, and OMA_WORKSPACE_QUOTA_ON_ERROR with strict validation", () => {
+    expect(loadNodeConfig(minimal).usage).toBeUndefined();
+
+    const config = loadNodeConfig({
+      ...minimal,
+      OMA_VIRTUAL_UNIT_PRICES: JSON.stringify({
+        version: 1,
+        currency: "USD",
+        units: {
+          sandbox_active_seconds: { usd_per_units: "0.003", unit_quantity: 60 },
+        },
+      }),
+      OMA_WORKSPACE_QUOTA: JSON.stringify({
+        window: { type: "calendar_month_utc" },
+        default_limits: {
+          max_total_spend_usd: "10.00",
+          max_virtual_units: { sandbox_active_seconds: 3600 },
+        },
+        deny_response: {
+          status: 429,
+          error_type: "workspace_quota_exceeded",
+          code: "monthly_cap",
+          message: "Monthly workspace quota exceeded",
+        },
+      }),
+      OMA_WORKSPACE_QUOTA_ON_ERROR: "fail_closed",
+    });
+
+    expect(config.usage?.virtualUnitPricing?.units.sandbox_active_seconds).toEqual({
+      usd_per_units: "0.003",
+      unit_quantity: 60,
+    });
+    expect(config.usage?.workspaceQuota?.defaultLimits?.maxTotalSpendUsd).toBe("10.00");
+    expect(config.usage?.workspaceQuota?.defaultLimits?.maxVirtualUnits).toEqual({
+      sandbox_active_seconds: 3600n,
+    });
+    expect(config.usage?.quotaOnError).toBe("fail_closed");
+
+    // Redaction serializes BigInt limits cleanly without throwing.
+    const redactedJson = JSON.stringify(redactNodeConfig(config));
+    expect(redactedJson).toContain("\"sandbox_active_seconds\":\"3600\"");
+
+    expect(() => loadNodeConfig({ ...minimal, OMA_VIRTUAL_UNIT_PRICES: "{bad" }))
+      .toThrow(/OMA_VIRTUAL_UNIT_PRICES must be valid JSON/);
+    expect(() => loadNodeConfig({ ...minimal, OMA_WORKSPACE_QUOTA: JSON.stringify({ deny_response: { status: 200 } }) }))
+      .toThrow(/between 400 and 599/);
+    expect(() => loadNodeConfig({ ...minimal, OMA_WORKSPACE_QUOTA_ON_ERROR: "ignore" }))
+      .toThrow(/OMA_WORKSPACE_QUOTA_ON_ERROR must be "fail_open" or "fail_closed"/);
   });
 });
 

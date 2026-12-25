@@ -12,27 +12,32 @@
 
 import type { Env } from "@open-managed-agents/shared";
 import { log, logWarn } from "@open-managed-agents/shared";
-import type { Services } from "@open-managed-agents/services";
-import { createMcpProxyRoutes, type McpProxyPorts } from "@open-managed-agents/http-routes/proxy";
+import { resolveTenantSql, type Services } from "@open-managed-agents/services";
+import { blobStoreFromR2 } from "@open-managed-agents/blob-store";
+import { BlobMcpReceiptStore, createMcpProxyRoutes, type McpProxyPorts } from "@open-managed-agents/http-routes/proxy";
 import type { ManagedCredentialResolver } from "@open-managed-agents/managed-credential-resolver";
 import { SqlSessionSource } from "@open-managed-agents/managed-agents-adapters-sql";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import { createCloudflareAccessLossRuntime } from "../lib/mcp-access-loss";
 import { createManagedCredentialResolver } from "../lib/managed-credential-resolver";
 
-/** One workspace's MCP gateway stores: v1 and legacy Sessions and Vaults in its tenant D1. */
-export function cfMcpProxyPorts(env: Env, tenantDb: D1Database, services: Services): McpProxyPorts {
+/** One workspace's MCP gateway stores: v1 and legacy Sessions and Vaults via SqlClient. */
+export function cfMcpProxyPorts(env: Env, tenantSql: SqlClient | D1Database, services: Services): McpProxyPorts {
+  const sql = sqlClientFromD1(tenantSql);
   let managedCredentials: ManagedCredentialResolver | undefined;
+  const filesBlobs = blobStoreFromR2(env.FILES_BUCKET);
   return {
-    sessions: { managed: new SqlSessionSource(new CfD1SqlClient(tenantDb)), legacy: services.sessions },
+    sessions: { managed: new SqlSessionSource(sql), legacy: services.sessions },
     legacyCredentials: services.credentials,
-    managedCredentials: () => (managedCredentials ??= createManagedCredentialResolver(env, tenantDb)),
-    accessLoss: createCloudflareAccessLossRuntime(env, tenantDb),
+    managedCredentials: () => (managedCredentials ??= createManagedCredentialResolver(env, sql)),
+    accessLoss: createCloudflareAccessLossRuntime(env, sql),
+    ...(filesBlobs ? { receipts: new BlobMcpReceiptStore({ blobs: filesBlobs }) } : {}),
     log: { info: log, warn: logWarn },
   };
 }
 
 export default createMcpProxyRoutes<{
   Bindings: Env;
-  Variables: { services: Services; tenantDb: D1Database };
-}>((_workspaceId, context) => cfMcpProxyPorts(context.env, context.var.tenantDb, context.var.services));
+  Variables: { services: Services; tenantDb?: D1Database; tenantSql?: SqlClient };
+}>((_workspaceId, context) => cfMcpProxyPorts(context.env, resolveTenantSql(context.var), context.var.services));

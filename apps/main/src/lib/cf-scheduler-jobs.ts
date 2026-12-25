@@ -14,17 +14,17 @@ import { createCfScheduler, type CfScheduler } from "@open-managed-agents/schedu
 import { memoryRetentionTick } from "@open-managed-agents/scheduler/jobs/memory-retention";
 import { webhookEventsRetentionTick } from "@open-managed-agents/scheduler/jobs/webhook-events-retention";
 import { tickEvalRuns } from "../eval-runner";
-import { dreamRecoveryTick } from "../cron/dream-recovery";
 import { SqlManagedSessionsComposition, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
-import { EnvironmentWorkEnqueuerService, admitAllSessionCreates } from "@open-managed-agents/managed-agents-application";
-import { EnvironmentAwareSessionEventDispatchRouter, SealedEnvironmentWorkSessionCredentialIssuer, StandardWebhookEnvironmentWorkWakeup } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { EnvironmentWorkEnqueuerService, admitAllSessionCreates, recoverClaimableWorkWakeups } from "@open-managed-agents/managed-agents-application";
+import { EnvironmentAwareSessionEventDispatchRouter, EnvironmentWorkSessionTokenIssuer, StandardWebhookEnvironmentWorkWakeup } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import type { SqlClient } from "@open-managed-agents/sql-client";
+import { reconcileCfSessionExecutionWakeups } from "./cf-session-wakeup-queue";
 
 /** Same Work credential namespaces as the HTTP composition. No turn runtime
  * is mounted here: cron may repair scheduling, never execute a model/tool. */
-export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlManagedSessionsComposition {
+function cfSessionSchedulingRecoveryContext(env: Env, client: SqlClient) {
   const secret = env.PLATFORM_ROOT_SECRET;
   const origin = env.PUBLIC_BASE_URL;
   if (!secret || !origin) throw new Error("Work recovery requires PLATFORM_ROOT_SECRET and PUBLIC_BASE_URL");
@@ -33,8 +33,8 @@ export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlMan
     seal: async ({ plaintext }) => ({ ciphertext: await workCrypto.encrypt(plaintext) }),
     open: async ({ ciphertext }) => ({ plaintext: await workCrypto.decrypt(ciphertext) }),
   });
-  const credentials = new SealedEnvironmentWorkSessionCredentialIssuer({
-    crypto: new WebCryptoAesGcm(secret, "managed.environment-work.session-token"), now: () => new Date(), apiBaseUrl: new URL(origin).origin,
+  const credentials = new EnvironmentWorkSessionTokenIssuer({
+    now: () => new Date(), apiBaseUrl: new URL(origin).origin,
   });
   const webhook = env.OMA_MANAGED_AGENTS_WEBHOOK_URL && env.OMA_MANAGED_AGENTS_WEBHOOK_SIGNING_KEY
     ? new StandardWebhookEnvironmentWorkWakeup({ endpoint: env.OMA_MANAGED_AGENTS_WEBHOOK_URL,
@@ -46,10 +46,15 @@ export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlMan
     workspaceId, store, credentials, clock: { now: () => new Date() }, ids: { nextEnvironmentWorkId: () => "work_" + crypto.randomUUID().replaceAll("-", "") },
     wakeup: { notifyRunStarted: async input => { await webhook?.notifyRunStarted(input); } },
   }));
-  return new SqlManagedSessionsComposition({ client, environments: new SqlSessionEnvironmentSource(client), runtime, eventDispatch: router,
+  const composition = new SqlManagedSessionsComposition({ client, environments: new SqlSessionEnvironmentSource(client), runtime, eventDispatch: router,
     lifecycle: { sessionStarted: async () => { throw new Error("Recovery cannot create a Session"); }, sessionStopped: async () => {} },
     admission: admitAllSessionCreates, sealer: { seal: async value => value }, clock: { now: () => new Date() },
     ids: { nextEventId: () => "unused", nextSessionId: () => "unused", nextOutcomeId: () => "unused", nextResourceId: () => "unused" } });
+  return { composition, store, webhook };
+}
+
+export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlManagedSessionsComposition {
+  return cfSessionSchedulingRecoveryContext(env, client).composition;
 }
 
 // Cron expressions are env-overridable so ops can shift sweeps without a
@@ -64,7 +69,6 @@ export function buildCfScheduler(env: Env): CfScheduler {
   const tickCron = envCron(env, "EVAL_TICK_CRON", "* * * * *");
   const memoryCron = envCron(env, "MEMORY_RETENTION_CRON", "* * * * *");
   const webhookCron = envCron(env, "WEBHOOK_EVENTS_RETENTION_CRON", "* * * * *");
-  const dreamsCron = envCron(env, "DREAM_RECOVERY_CRON", "* * * * *");
   scheduler.register({
     name: "session-work-recovery", cron: "* * * * *",
     handler: async () => {
@@ -74,7 +78,7 @@ export function buildCfScheduler(env: Env): CfScheduler {
         const cursorKey = "session-work-recovery-cursor:" + shardName;
         const raw = await services.kv.get(cursorKey);
         const after = raw ? JSON.parse(raw) as { workspaceId: string; sessionId: string } : undefined;
-        const composition = cfSessionSchedulingRecovery(env, new CfD1SqlClient(db));
+        const { composition, store, webhook } = cfSessionSchedulingRecoveryContext(env, new CfD1SqlClient(db));
         try {
           const page = await composition.recoverSchedulingPage({ limit: 20, after,
             onError: err => logError({ op: "cron.session_work_recovery", shard: shardName, err }, "Session scheduling recovery deferred") });
@@ -82,6 +86,16 @@ export function buildCfScheduler(env: Env): CfScheduler {
           // Work CAS and canonical consumption still decide all execution.
           if (page.next) await services.kv.put(cursorKey, JSON.stringify(page.next));
           else await services.kv.delete(cursorKey);
+          if (webhook) {
+            await recoverClaimableWorkWakeups({
+              store,
+              wakeup: webhook,
+              clock: { now: () => new Date() },
+              limit: 20,
+              sessionNeedsRecovery: scope => composition.hasPendingWork(scope),
+              onError: err => logError({ op: "cron.session_work_wakeup_recovery", shard: shardName, err }, "Claimable work wakeup recovery deferred"),
+            });
+          }
         } finally { await composition.stopAll(); }
       });
     },
@@ -124,10 +138,33 @@ export function buildCfScheduler(env: Env): CfScheduler {
     }),
   });
 
+  // Bounded D1 outbox wakeup reconciler (#589): recovers cloud-mode sessions
+  // whose initial SessionDO notification was lost and which have no DO alarm.
   scheduler.register({
-    name: "dream-recovery",
-    cron: dreamsCron,
-    handler: () => dreamRecoveryTick(env),
+    name: "session-execution-wakeup-recovery",
+    cron: envCron(env, "SESSION_WAKEUP_RECOVERY_CRON", "* * * * *"),
+    handler: async () => {
+      await forEachShardServices(env, async (_services, shardName) => {
+        const db = (env as unknown as Record<string, D1Database | undefined>)[shardName];
+        if (!db) return;
+        const report = await reconcileCfSessionExecutionWakeups({
+          env,
+          sql: new CfD1SqlClient(db),
+          limit: 20,
+          onError: (err) =>
+            logError(
+              { op: "cron.session_execution_wakeup_recovery", shard: shardName, err },
+              "Session execution wakeup recovery deferred",
+            ),
+        });
+        if (report.dispatched > 0 || report.failed > 0) {
+          log(
+            { op: "cron.session_execution_wakeup_recovery", shard: shardName, ...report },
+            "session execution wakeup recovery pass finished",
+          );
+        }
+      });
+    },
   });
 
   // Design §0.0 rule 14: the agent worker reaches the Sandbox DOs, so it runs

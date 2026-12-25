@@ -80,11 +80,19 @@ export class EnvironmentAwareSessionLifecycleRouter
       environmentId: input.session.environmentId,
     });
     if (environment === null) {
-      throw new Error(
-        `Environment ${input.session.environmentId} was not found while stopping Session ${input.sessionId}`,
-      );
-    }
-    if (environmentExecutionAuthority(environment, input.session) === "session_execution") {
+      // The Environment can be gone before its Sessions stop: operators delete
+      // Environments that still have live Sessions, and deleteSession runs this
+      // hook after the Session row is already removed. For a deletion there is
+      // nothing left to stop through the Environment's placement, so fall
+      // through to best-effort cleanup instead of failing the DELETE. Other
+      // stop reasons keep the strict lookup: a live stop should surface the
+      // missing Environment rather than silently skip routing.
+      if (input.reason !== "deleted") {
+        throw new Error(
+          `Environment ${input.session.environmentId} was not found while stopping Session ${input.sessionId}`,
+        );
+      }
+    } else if (environmentExecutionAuthority(environment, input.session) === "session_execution") {
       await this.dependencies.runtime.sessionStopped(input);
     } else {
       const result = await this.dependencies.selfHostedWork.stop({
@@ -241,12 +249,35 @@ export class EnvironmentAwareSessionEventStreamRouter
   subscribe(
     input: SubscribeSessionEvents | SubscribeSessionThreadEvents,
   ): AsyncIterable<StreamSessionEvent> {
-    return this.route(input);
+    // Hand-written rather than an async generator: a generator waiting on
+    // its inner stream queues return() until the next event, so a reader
+    // that disconnects from an idle Session would stay subscribed.
+    let inner: Promise<AsyncIterator<StreamSessionEvent>> | undefined;
+    let closed = false;
+    const open = () => inner ??= this.route(input);
+    const done = (): IteratorResult<StreamSessionEvent> => ({ value: undefined, done: true });
+    return {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          if (closed) return done();
+          const iterator = await open();
+          return closed ? done() : iterator.next();
+        },
+        return: async () => {
+          closed = true;
+          if (inner !== undefined) {
+            const iterator = await inner.catch(() => undefined);
+            await iterator?.return?.();
+          }
+          return done();
+        },
+      }),
+    };
   }
 
-  private async *route(
+  private async route(
     input: SubscribeSessionEvents | SubscribeSessionThreadEvents,
-  ): AsyncIterable<StreamSessionEvent> {
+  ): Promise<AsyncIterator<StreamSessionEvent>> {
     const environment = await this.dependencies.environments.find({
       workspaceId: input.workspaceId,
       environmentId: input.session.environmentId,
@@ -259,10 +290,8 @@ export class EnvironmentAwareSessionEventStreamRouter
     const stream = environmentExecutionAuthority(environment, input.session) === "session_execution"
       ? this.dependencies.runtime
       : this.dependencies.selfHosted;
-    if ("threadId" in input) {
-      yield* stream.subscribe(input);
-    } else {
-      yield* stream.subscribe(input);
-    }
+    return "threadId" in input
+      ? stream.subscribe(input)[Symbol.asyncIterator]()
+      : stream.subscribe(input)[Symbol.asyncIterator]();
   }
 }

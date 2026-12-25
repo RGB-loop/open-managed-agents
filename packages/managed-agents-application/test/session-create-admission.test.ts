@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MemorySessionStore } from "@open-managed-agents/session-store-memory";
-import type { Agent } from "../src/domain/agent";
-import type { Environment } from "../src/domain/environment";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import {
   SessionCreateAdmissionService,
   SessionsApplicationService,
@@ -153,5 +153,45 @@ describe("SessionsApplicationService admission", () => {
     await service({ admit }).svc.createSession({ agent: { type: "latest", agentId: agent.id }, environmentId: cloud.id });
     expect(admit.mock.calls.map((call) => (call as unknown as [{ isLocalRuntime: boolean }])[0].isLocalRuntime))
       .toEqual([true, true, false]);
+  });
+
+  it("passes environmentPlainEnv on createSession and runs admitVaultUpdate when vaultIds change", async () => {
+    const admit = vi.fn(async () => ({ type: "admitted" as const }));
+    const admitVaultUpdate = vi.fn(async () => ({
+      type: "invalid_request" as const,
+      message: "Environment plain env conflicts with attached Vault credential(s): API_KEY",
+    }));
+    const envWithPlain: Environment = {
+      ...cloud,
+      openma: { env: { API_KEY: "plain", LOG_LEVEL: "info" } },
+    };
+    const { svc } = service({ admit, admitVaultUpdate }, { environment: envWithPlain });
+    const created = await svc.createSession({
+      agent: { type: "latest", agentId: agent.id },
+      environmentId: envWithPlain.id,
+      vaultIds: [],
+    });
+    expect(created.type).toBe("created");
+    expect(admit).toHaveBeenCalledWith(expect.objectContaining({
+      environmentPlainEnv: { API_KEY: "plain", LOG_LEVEL: "info" },
+    }));
+
+    const rejected = await svc.updateSession({
+      sessionId: "session_01",
+      vaultIds: ["vlt_01"],
+    });
+    expect(rejected).toEqual({
+      type: "invalid_request",
+      message: "Environment plain env conflicts with attached Vault credential(s): API_KEY",
+    });
+    expect(admitVaultUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceId: "workspace_01",
+      environmentId: "env_01",
+      isLocalRuntime: false,
+      vaultIds: ["vlt_01"],
+      environmentPlainEnv: { API_KEY: "plain", LOG_LEVEL: "info" },
+    }));
+    const retrieved = await svc.retrieveSession({ sessionId: "session_01" });
+    expect(retrieved).toMatchObject({ type: "found", session: { vaultIds: [] } });
   });
 });

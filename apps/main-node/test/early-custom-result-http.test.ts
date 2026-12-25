@@ -10,6 +10,7 @@ import { PiHarness, registerHarness, type HarnessContext } from "@open-managed-a
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane, type NodeControlPlane } from "../src/control-plane";
+import { wrapSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 it.each([{ ordinary: "bash", earlyAll: false, steering: false }, { ordinary: "mcp", earlyAll: false, steering: false }, { ordinary: "bash", earlyAll: true, steering: false }, { ordinary: "bash", earlyAll: false, steering: true }])("$ordinary earlyAll=$earlyAll steering=$steering: accepts an early custom answer over HTTP/SSE while bash is blocked, reconnects and resumes a durable park after restart without replay", async ({ ordinary, earlyAll, steering }) => {
   const dir = mkdtempSync(join(tmpdir(), "oma-early-custom-"));
@@ -39,7 +40,6 @@ it.each([{ ordinary: "bash", earlyAll: false, steering: false }, { ordinary: "mc
     harnessHistories.push(structuredClone(ctx.runtime.history.getEvents()));
     await new PiHarness().run({ ...ctx,
       pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
-      tools: ordinary === "bash" ? { ...ctx.tools, bash: { ...ctx.tools.bash!, execute: effect } } : ctx.tools,
     });
   } }));
   const config = loadNodeConfig({ NODE_ENV: "test", AUTH_DISABLED: "1",
@@ -49,7 +49,23 @@ it.each([{ ordinary: "bash", earlyAll: false, steering: false }, { ordinary: "mc
     SANDBOX_WORKDIR: join(dir, "sandboxes"), MEMORY_BLOB_DIR: join(dir, "memories"),
     FILES_BLOB_DIR: join(dir, "files"), SESSION_OUTPUTS_DIR: join(dir, "outputs"),
   });
-  let cp: NodeControlPlane = await createNodeControlPlane(await nodeDefaults(config));
+  const buildComponents = async () => {
+    const components = await nodeDefaults(config);
+    if (ordinary !== "bash") return components;
+    const wrap = (target: any) => new Proxy(target, {
+      get(obj, key) {
+        if (key === "exec") {
+          return async (command: string, ...args: any[]) =>
+            command === "controlled side effect" ? effect() : obj.exec(command, ...args);
+        }
+        const value = Reflect.get(obj, key, obj);
+        return typeof value === "function" ? value.bind(obj) : value;
+      },
+    });
+    components.sessionSandboxAdapter = wrapSessionSandboxAdapter(components.sessionSandboxAdapter!, wrap);
+    return components;
+  };
+  let cp: NodeControlPlane = await createNodeControlPlane(await buildComponents());
   await cp.start();
   const inspection = new Database(join(dir, "oma.db"), { readonly: true });
   const server = serve({ fetch: request => cp.fetch(request), hostname: "127.0.0.1", port: 0 });
@@ -124,7 +140,7 @@ it.each([{ ordinary: "bash", earlyAll: false, steering: false }, { ordinary: "mc
     for (const controller of controllers) controller.abort(); await Promise.all(readers);
     recordPhase("ordinary persisted and parked before control-plane restart");
     await cp.stop("durable-restart");
-    cp = await createNodeControlPlane(await nodeDefaults(config)); await cp.start();
+    cp = await createNodeControlPlane(await buildComponents()); await cp.start();
     await openStream(session.id); await history();
     recordPhase("recreated control plane from durable SQLite");
     await answer("early-last");

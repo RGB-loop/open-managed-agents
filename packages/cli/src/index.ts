@@ -8,7 +8,6 @@ import { randomBytes } from "node:crypto";
 import type {
   AgentConfig,
   ModelCard,
-  RuntimePairingTokenResponse,
   SessionMeta,
 } from "@open-managed-agents/api-types";
 import {
@@ -19,8 +18,12 @@ import {
   decodeManagedStreamEvent,
   type ManagedStreamEvent,
 } from "@openma/common/protocol/managed";
-import { DEFAULT_API_BASE_URL, DEFAULT_BRIDGE_SERVER_URL } from "./bridge/lib/defaults.js";
-import { currentProfile } from "./bridge/lib/platform.js";
+import {
+  buildCliLoginUrl,
+  currentProfile,
+  resolveApiBaseUrl,
+  resolveLoginBaseUrl,
+} from "./profile.js";
 import { withNetworkCause } from "./network-error.js";
 import { parseAgentWrite } from "./agent-write.js";
 import { EVALS_COMMANDS, runEvalsCommand } from "./evals.js";
@@ -162,7 +165,7 @@ function loadConfig(): Config {
   const stored = readCredentials();
   if (envKey) {
     return {
-      baseUrl: envBase || stored?.base_url || DEFAULT_API_BASE_URL,
+      baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored?.base_url }),
       apiKey: envKey,
       json: false,
       source: "env",
@@ -176,7 +179,7 @@ function loadConfig(): Config {
       process.exit(1);
     }
     return {
-      baseUrl: envBase || stored.base_url,
+      baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored.base_url }),
       apiKey: profile.token,
       json: false,
       source: "stored",
@@ -197,16 +200,31 @@ function loadConfigOptional(): Config {
   const envTenant = process.env.OMA_TENANT_ID;
   const stored = readCredentials();
   if (envKey) {
-    return { baseUrl: envBase || stored?.base_url || DEFAULT_API_BASE_URL, apiKey: envKey, json: false, source: "env" };
+    return {
+      baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored?.base_url }),
+      apiKey: envKey,
+      json: false,
+      source: "env",
+    };
   }
   if (stored) {
     const activeId = envTenant || stored.active_tenant_id;
     const profile = stored.tenants[activeId];
     if (profile) {
-      return { baseUrl: envBase || stored.base_url, apiKey: profile.token, json: false, source: "stored" };
+      return {
+        baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored.base_url }),
+        apiKey: profile.token,
+        json: false,
+        source: "stored",
+      };
     }
   }
-  return { baseUrl: envBase || DEFAULT_API_BASE_URL, apiKey: "", json: false, source: "missing" };
+  return {
+    baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase }),
+    apiKey: "",
+    json: false,
+    source: "missing",
+  };
 }
 
 // ─── API Client ───
@@ -266,11 +284,14 @@ async function apiFetch<T = unknown>(config: Config, path: string, init?: Reques
 //
 //   streamChat   — subscribe to GET /v1/sessions/:id/events/stream, then
 //                  POST one user.message to /v1/sessions/:id/events and
-//                  read text/event-stream until session.status_idle,
-//                  render text deltas inline + thinking deltas dimmed
-//                  + tool calls as one-line headers. Auto-closes on
-//                  the FIRST status_idle (server scopes the SSE to the
-//                  just-posted turn). Drops back to the prompt when done.
+//                  read text/event-stream, rendering text deltas inline
+//                  + thinking deltas dimmed + tool calls as one-line
+//                  headers. Stops at the first session.status_idle or
+//                  session.status_terminated. The stream is session-wide
+//                  (not scoped to the posted turn), so the exit code is
+//                  derived from that event: end_turn → 0, requires_action
+//                  → 3, anything else (error frame, terminated, other
+//                  stop_reason, stream closed early) → 1.
 //
 //   tailSession  — GET /v1/sessions/:id/events/stream, never closes;
 //                  prints every event as one JSON line. Pipe into jq.
@@ -323,7 +344,14 @@ const dim = (s: string) => (tty ? `\x1b[2m${s}\x1b[0m` : s);
 const cyan = (s: string) => (tty ? `\x1b[36m${s}\x1b[0m` : s);
 const yellow = (s: string) => (tty ? `\x1b[33m${s}\x1b[0m` : s);
 
-async function streamChat(config: Config, sessionId: string, text: string): Promise<void> {
+// `oma sessions chat` exit codes. 0 = the turn ended with end_turn.
+// 3 = the session is parked on requires_action (tool confirmation or custom
+// tool result). 1 = the turn did not finish (error frame, terminated,
+// retries_exhausted / budget_reached, or the stream closed before idle).
+const CHAT_EXIT_FAILED = 1;
+const CHAT_EXIT_REQUIRES_ACTION = 3;
+
+async function streamChat(config: Config, sessionId: string, text: string): Promise<number> {
   const controller = new AbortController();
   const res = await rawStream(
     config,
@@ -334,6 +362,15 @@ async function streamChat(config: Config, sessionId: string, text: string): Prom
   let thinkOpen = false;      // are we mid-thinking on stderr?
   const streamedEventTypes = new Map<string, string>();
   const streamedAssistantIds = new Set<string>();
+  const endLines = () => {
+    if (textOpen) { process.stdout.write("\n"); textOpen = false; }
+    if (thinkOpen) { process.stderr.write("\n"); thinkOpen = false; }
+  };
+  const fail = (message: string) => {
+    endLines();
+    process.stderr.write(yellow(`✗ ${message}`) + "\n");
+    return CHAT_EXIT_FAILED;
+  };
   try {
     await apiFetch(config, `/v1/sessions/${sessionId}/events`, {
       method: "POST",
@@ -345,6 +382,13 @@ async function streamChat(config: Config, sessionId: string, text: string): Prom
       }),
     });
     for await (const ev of parseSSE(res)) {
+      if (ev.type === "error") {
+        // `event: error` frame (apiError envelope) — the server gave up on
+        // this stream; the turn's outcome is unknown.
+        const err = ev.error as { type?: unknown; message?: unknown } | undefined;
+        const message = typeof err?.message === "string" ? err.message : JSON.stringify(ev.error ?? ev);
+        return fail(`stream error: ${message}`);
+      }
       if (ev.type === "event_start") {
         const preview = ev.event;
         if (preview && typeof preview === "object") {
@@ -422,11 +466,30 @@ async function streamChat(config: Config, sessionId: string, text: string): Prom
               : `⚠ ${normalized.source ? `${normalized.source}: ` : ""}${normalized.message}`,
           ) + "\n");
           break;
-        case "turn_complete":
-          if (textOpen) { process.stdout.write("\n"); textOpen = false; }
-          return;
+        case "turn_complete": {
+          endLines();
+          const reason = normalized.stopReason;
+          if (reason === undefined || reason === "end_turn") return 0;
+          if (reason === "requires_action") {
+            const ids = normalized.awaitingEventIds ?? [];
+            process.stderr.write(yellow(
+              `⏸ session is waiting on ${ids.length || "a"} pending action${ids.length === 1 ? "" : "s"}` +
+              (ids.length ? `: ${ids.join(", ")}` : ""),
+            ) + "\n");
+            process.stderr.write(dim(
+              `  Answer with POST /v1/sessions/${sessionId}/events: user.tool_confirmation ` +
+              `{tool_use_id, result: "allow"|"deny"} or user.custom_tool_result {custom_tool_use_id, content}.\n` +
+              `  Then follow the turn with: oma sessions tail ${sessionId}\n`,
+            ));
+            return CHAT_EXIT_REQUIRES_ACTION;
+          }
+          return fail(`turn stopped: ${reason}`);
+        }
+        case "turn_terminated":
+          return fail("session terminated before the turn finished");
       }
     }
+    return fail("event stream closed before the turn finished (no session.status_idle)");
   } finally {
     controller.abort();
   }
@@ -534,13 +597,13 @@ async function authLogin(baseUrl: string, requestedTenant?: string): Promise<voi
   const state = randomBytes(16).toString("hex");
   const port = 19500 + Math.floor(Math.random() * 500);
   const callback = `http://127.0.0.1:${port}/callback`;
-  const params = new URLSearchParams({
+  const loginUrl = buildCliLoginUrl({
+    baseUrl,
     callback,
     state,
     hostname: hostname(),
+    tenant: requestedTenant,
   });
-  if (requestedTenant) params.set("tenant", requestedTenant);
-  const loginUrl = `${baseUrl}/cli/login?${params.toString()}`;
 
   interface CallbackToken {
     tenant_id: string;
@@ -746,7 +809,10 @@ const commands: Cmd[] = [
     usage: "oma auth login [--base-url <url>] [--tenant <id>]", desc: "Open browser to authenticate; --tenant pre-picks a workspace",
     http: "POST   /v1/oma/me/cli-tokens (browser handoff via /cli/login)",
     async run(_config, args) {
-      const baseUrl = (flag(args, "--base-url") ?? process.env.OMA_BASE_URL ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
+      const baseUrl = resolveLoginBaseUrl({
+        baseUrlFlag: flag(args, "--base-url"),
+        envBaseUrl: process.env.OMA_BASE_URL,
+      });
       const tenant = flag(args, "--tenant");
       await authLogin(baseUrl, tenant);
     },
@@ -901,65 +967,6 @@ const commands: Cmd[] = [
     },
   },
 
-  // Runtimes — user-registered local machines running `oma bridge daemon`.
-  // Used as the spawn host for ACP-proxy agents (claude-code etc.).
-  {
-    group: "Runtimes", match: ["runtime", "list"],
-    usage: "oma runtime list", desc: "List registered local runtimes",
-    http: "GET    /v1/oma/runtimes",
-    async run(config) {
-      const { runtimes } = await apiFetch<{ runtimes: Array<{
-        id: string; hostname: string; os: string; status: string;
-        version: string; agents: Array<{ id: string }>; last_heartbeat: number | null;
-      }> }>(config, "/v1/oma/runtimes");
-      if (config.json) { console.log(JSON.stringify(runtimes, null, 2)); return; }
-      if (!runtimes.length) {
-        console.log("No runtimes. Register one with `oma bridge setup` on the target machine");
-        console.log("(headless machine: `oma runtime pair` prints a one-time setup command).");
-        return;
-      }
-      table([
-        ["ID", "HOSTNAME", "OS", "STATUS", "VER", "AGENTS", "HEARTBEAT"],
-        ...runtimes.map((r) => [
-          r.id.slice(0, 8) + "…",
-          r.hostname,
-          r.os,
-          r.status,
-          r.version,
-          r.agents.map((a) => a.id).join(",") || "—",
-          r.last_heartbeat ? new Date(r.last_heartbeat * 1000).toISOString().slice(11, 19) : "—",
-        ]),
-      ]);
-    },
-  },
-  {
-    group: "Runtimes", match: ["runtime", "pair"],
-    usage: "oma runtime pair [--ttl <seconds>]", desc: "Mint a one-time pairing command for a headless machine",
-    http: "POST   /v1/oma/runtimes/pairing-tokens {ttl_seconds?}",
-    async run(config, args) {
-      const ttl = flag(args, "--ttl");
-      const minted = await apiFetch<RuntimePairingTokenResponse>(config, "/v1/oma/runtimes/pairing-tokens", {
-        method: "POST",
-        body: JSON.stringify(ttl === undefined ? {} : { ttl_seconds: Number(ttl) }),
-      });
-      if (config.json) { console.log(JSON.stringify(minted, null, 2)); return; }
-      console.log("Run this on the machine to connect (single use, expires " +
-        `${new Date(minted.expires_at * 1000).toISOString()}):\n`);
-      console.log(`  ${minted.install_command}\n`);
-      console.log("It will appear in `oma runtime list` once the daemon attaches.");
-    },
-  },
-  {
-    group: "Runtimes", match: ["runtime", "rm"], needsArg: true,
-    usage: "oma runtime rm <id>", desc: "Revoke a runtime + all its tokens",
-    http: "DELETE /v1/oma/runtimes/:id",
-    async run(config, args) {
-      await apiFetch(config, `/v1/oma/runtimes/${args[0]}`, { method: "DELETE" });
-      console.log(`Runtime revoked: ${args[0]}`);
-      console.log("The daemon will stop reconnecting after a few backoff cycles.");
-    },
-  },
-
   // Sessions
   {
     group: "Sessions", match: ["sessions", "list"],
@@ -1008,12 +1015,13 @@ const commands: Cmd[] = [
   },
   {
     group: "Sessions", match: ["sessions", "chat"], needsArg: true,
-    usage: "oma sessions chat <id> <text>", desc: "Send a turn AND stream the reply token-by-token",
+    usage: "oma sessions chat <id> <text>", desc: "Send a turn AND stream the reply (exit 0 end_turn, 3 requires_action, 1 failed)",
     http: "GET    /v1/sessions/:id/events/stream + POST /v1/sessions/:id/events",
     async run(config, args) {
       const text = args.slice(1).join(" ");
       if (!text) { console.error("Usage: oma sessions chat <id> <text>"); process.exit(1); }
-      await streamChat(config, args[0], text);
+      // exitCode (not exit()) so buffered stderr is flushed on every platform.
+      process.exitCode = await streamChat(config, args[0], text);
     },
   },
   {
@@ -2344,18 +2352,21 @@ function usage() {
     console.log(`    ${c.usage.padEnd(42)} ${c.desc}`);
   }
   console.log(`
-  Bridge (local runtime):
-    oma bridge setup [--force] [--no-service]    Pair this machine with OMA + start daemon
-    oma bridge setup --token <omrp_…>            Headless pairing (token from \`oma runtime pair\`)
-    oma bridge status                            Show creds + probe server reachability
-    oma bridge refresh                           Reconcile authorized tenants + reload daemon
-    oma bridge agents refresh                    Re-detect agents + offer wrapper installs
-    oma bridge uninstall                         Stop service + remove creds
-    (oma bridge daemon                           Internal: launched by service mgr / debugging)
+  Local Agent & Pull Worker (personal PC, zero BoxLite / zero Docker):
+    oma local run "<prompt>" [--cwd .] [--state .oma/local-session.jsonl]
+                                                 Run a resumable local agent turn
+    oma local chat [--cwd .] [--state …]         Interactive local agent REPL
+    oma local exec <tool> '<json>' [--cwd .]     Execute bash/read/write/edit/glob/grep locally
+    oma local inspect <state.jsonl>              Fold & inspect a local OMA JSONL Event Log
+    oma worker run --poll-url <url> --complete-url <url> [--once] [--cwd .]
+                                                 Zero-BoxLite pull tool worker in local cwd
 
   API Reference:
     oma api                                    Show all HTTP endpoints
     oma api <resource>                         Show endpoints for a resource
+
+Exit status of 'oma sessions chat':
+  0 end_turn · 3 requires_action (pending event ids on stderr) · 1 turn did not finish
 
 Environment:
   OMA_BASE_URL   API base (default: https://app.openma.ai)
@@ -2406,87 +2417,26 @@ async function main() {
   try { currentProfile(); }
   catch (e) { console.error(`Error: ${(e as Error).message}`); process.exit(2); }
 
-  // Bridge subcommands (oma bridge {setup,daemon,status,uninstall}) are
-  // self-contained — they don't need the api-key config and have their own
-  // argv parsing. Dispatch early to keep the main commands array unaware.
+  // Standalone local agent & zero-BoxLite pull tool worker (no cloud API key required).
+  if (args[0] === "local") {
+    const { runLocalCommand } = await import("./local.js");
+    const code = await runLocalCommand(args.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
+  }
+  if (args[0] === "worker") {
+    const { runWorkerCommand } = await import("./local.js");
+    const code = await runWorkerCommand(args.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
   if (args[0] === "bridge") {
-    const sub = args[1] ?? "";
-    process.argv.splice(2, 2); // strip "bridge" + subname so commands' parseArgs sees flags only
-    switch (sub) {
-      case "setup": {
-        // Default browser-origin to wherever serverUrl points so a single
-        // --server-url flips both the API endpoint AND the OAuth redirect.
-        // Otherwise --server-url=https://app.staging.openma.dev would open
-        // the OAuth dance against prod app.openma.ai and the resulting code
-        // would fail at exchange ("invalid code"). Two separate flags are
-        // still useful for split dev setups (web on one host, api on
-        // another) — keep --browser-origin as an explicit override.
-        const serverUrl = flag(args, "--server-url") ?? DEFAULT_BRIDGE_SERVER_URL;
-        const { runSetup } = await import("./bridge/commands/setup.js");
-        const { pairingTokenFrom } = await import("./bridge/lib/pairing.js");
-        await runSetup({
-          serverUrl,
-          browserOrigin: flag(args, "--browser-origin") ?? serverUrl,
-          noService: args.includes("--no-service"),
-          force: args.includes("--force"),
-          yes: args.includes("--yes") || args.includes("-y"),
-          pairingToken: pairingTokenFrom(flag(args, "--token")),
-        });
-        return;
-      }
-      case "daemon": {
-        const { runDaemon } = await import("./bridge/commands/daemon.js");
-        await runDaemon();
-        return;
-      }
-      case "status": {
-        const { runStatus } = await import("./bridge/commands/status.js");
-        await runStatus();
-        return;
-      }
-      case "uninstall": {
-        const { runUninstall } = await import("./bridge/commands/uninstall.js");
-        await runUninstall();
-        return;
-      }
-      case "agents": {
-        const { runAgents } = await import("./bridge/commands/agents.js");
-        await runAgents(args.slice(2));
-        return;
-      }
-      case "refresh": {
-        const { runRefresh } = await import("./bridge/commands/refresh.js");
-        await runRefresh();
-        return;
-      }
-      case "profiles": {
-        const sub2 = args[2] ?? "list";
-        if (sub2 !== "list" && sub2 !== "ls") {
-          console.error(`Unknown subcommand: oma bridge profiles ${sub2}\n  Try: oma bridge profiles list`);
-          process.exit(1);
-        }
-        const { runProfilesList } = await import("./bridge/commands/profiles.js");
-        await runProfilesList();
-        return;
-      }
-      default:
-        console.error(
-          "oma bridge — pair a local ACP agent with OMA\n\n" +
-          "  oma bridge setup [--server-url=…] [--no-service] [--force] [--yes] [--token=omrp_…]\n" +
-          "                                       Pair + install service + start daemon\n" +
-          "                                       (--token / OMA_PAIRING_TOKEN: headless, no browser)\n" +
-          "  oma bridge status                    Creds + service kind + probe server\n" +
-          "  oma bridge refresh                   Reconcile authorized tenants + reload daemon\n" +
-          "  oma bridge profiles list             List all installed daemon profiles on this machine\n" +
-          "  oma bridge agents refresh [--yes]    Re-scan + offer-install wrappers + reload\n" +
-          "  oma bridge uninstall                 Stop service + remove creds\n" +
-          "  oma bridge daemon                    (internal — launched by service mgr / for debug)\n" +
-          "\n" +
-          "  Use --profile <name> (or OMA_PROFILE=<name>) to run multiple\n" +
-          "  daemons side-by-side (e.g. prod in launchd + staging foreground).\n",
-        );
-        process.exit(sub ? 1 : 0);
-    }
+    console.error(
+      "Error: `oma bridge` and the legacy RuntimeRoom relay were retired in ADR 0019.\n" +
+      "Use `oma worker run` (CMA Environment Work) or `oma local` instead.",
+    );
+    process.exit(1);
   }
 
   // Strip --json from args so subcommand matchers don't see it.

@@ -12,6 +12,7 @@ import { synchronizeNodeManagedMemoryStores } from "./node-managed-memory-stores
 import type { NodeManagedSessionOutputCollector } from "./node-managed-session-outputs.js";
 import type { NodeSharedSessionOutputs } from "./node-shared-session-outputs.js";
 import type { NodeSessionSandboxOptions, NodeWorkStorageInput } from "./node-session-sandbox.js";
+import { applyEnvironmentPlainEnv } from "./node-environment-env.js";
 
 export interface NodeSessionStorageDeps {
   memoryStoreMode: "native" | "file_sync";
@@ -42,26 +43,39 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
       // restores/publishes them instead), whatever the provider could offer.
       const nativeOutputs = deps.sharedOutputs === undefined
         && (sandbox as {sessionOutputMountCapabilities?:()=>{durability:string}|null}).sessionOutputMountCapabilities?.()?.durability === "durable";
-      if (nativeOutputs || deps.memoryStoreMode === "native" && session.resources.some(r=>r.type==="memory_store" && r.access==="read_write")) await drainNodeNativeWorkStorage(input, { outputs: nativeOutputs });
+      let ranIntermediateIo = false;
+      if (nativeOutputs || deps.memoryStoreMode === "native" && session.resources.some(r=>r.type==="memory_store" && r.access==="read_write")) {
+        ranIntermediateIo = true;
+        await drainNodeNativeWorkStorage(input, { outputs: nativeOutputs });
+      }
       const memories = deps.memories(workspaceId);
       if (deps.memoryStoreMode === "file_sync") {
+        ranIntermediateIo = true;
         await synchronizeNodeManagedMemoryStores({ session, sandbox, memories, authorize, signal: new AbortController().signal });
       } else {
         const synchronizer = new ManagedMemoryBlobWorkspaceSynchronizer(deps.memoryBlobs, new ManagedMemoryWorkspaceReconciler(memories), memories);
         for (const resource of session.resources) {
           if (resource.type !== "memory_store" || resource.access !== "read_write") continue;
+          ranIntermediateIo = true;
           if (!await authorize()) throw new Error("Work claim lost during Memory synchronization");
-          const result = await synchronizer.synchronize({ workspaceId, sessionId: session.id, runtimeGeneration, memoryStoreId: resource.memoryStoreId, authorize });
+          const result = await synchronizer.synchronize({
+            workspaceId,
+            sessionId: session.id,
+            runtimeGeneration,
+            memoryStoreId: resource.memoryStoreId,
+            authorize,
+            actor: { kind: "session", sessionId: session.id },
+          });
           if (result.type === "fence_lost") throw new Error("Work claim lost during Memory synchronization");
           if (result.type === "distrusted") throw new Error("Writable Managed Memory workspace became distrusted: " + resource.memoryStoreId);
           if (result.conflicts.length > 0) deps.warn({ conflicts: result.conflicts, op: "main-node.managed_memory.conflicts", sessionId: session.id, workspaceId }, "Managed Memory synchronization kept canonical winners for conflicts");
         }
       }
-      if (!await authorize()) throw new Error("Work claim lost before output synchronization");
+      if (ranIntermediateIo && !await authorize()) throw new Error("Work claim lost before output synchronization");
       await deps.workOutputs.synchronize(input);
       if (!await authorize()) throw new Error("Work claim lost during output synchronization");
     },
-    async attach({ workspaceId, session, sandbox, runtimeGeneration, executionFence, authorizeMemoryMutation, signal }) {
+    async attach({ workspaceId, session, environment, sandbox, runtimeGeneration, executionFence, authorizeMemoryMutation, signal }) {
       // Shared outputs are not a live mount: hydrate canonical files into a
       // fresh sandbox before inputs are staged, so input mounts under the
       // outputs directory win and the next turn can read prior outputs.
@@ -74,6 +88,7 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
         ...(authorizeMemoryMutation !== undefined ? { authorizeMemoryMutation } : executionFence === undefined ? {} : { authorizeMemoryMutation: () => deps.isFenceActive(executionFence) }),
         signal,
       });
+      await applyEnvironmentPlainEnv(sandbox, environment);
     },
     async synchronize({ workspaceId, session, sandbox, runtimeGeneration, executionFence }) {
       const memories = deps.memories(workspaceId);
@@ -94,6 +109,7 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
           runtimeGeneration,
           executionFence,
           isFenceActive: deps.isFenceActive,
+          actor: { kind: "session", sessionId: session.id },
         });
         if (result.type === "fence_lost") throw new Error(`Managed Memory synchronization lost the execution fence for ${session.id}`);
         if (result.type === "not_found") throw new Error(`Managed Session ${session.id} disappeared before Memory synchronization`);
